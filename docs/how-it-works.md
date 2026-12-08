@@ -1149,6 +1149,13 @@ or the second wrapper throws: a sequence that runs beside another cannot be park
 behind it. The honest global-order answer for a projection is *no queue at
 all*: propagate and retry.
 
+A lane can be finer than its sequence: `deadLettering(p, queue, sequenceOf, laneOf)`.
+The sequence still decides what runs one event at a time and which segment an
+event is in; a failure parks only its lane, named by the sequence and the lane
+together (`["register-1","receipt-7"]`), and the rest of the sequence goes on in
+log order. One register's receipts then run one at a time while a receipt that
+fails parks only itself.
+
 ### Segments: several nodes, one processor
 
 A processor's work is split into **segments**, each with its own token row and its

@@ -78,6 +78,11 @@ export type EventProcessor<U extends UnitOfWork = UnitOfWork, S extends EventSto
    * {@link deadLettering}, together with {@link deadLetterQueue}.
    */
   readonly sequence?: Sequence
+  /**
+   * A finer lane within each {@link sequence} that a failing event parks: only its lane, and what follows it there, waits.
+   * Set by {@link deadLettering}. Absent: the lane is the whole sequence.
+   */
+  readonly lane?: Sequence
   /** Where a failing event parks. Absent: the batch fails and is retried. Keyed on `U`. */
   readonly deadLetterQueue?: SequencedDeadLetterQueue<U>
   /**
@@ -205,14 +210,22 @@ export function concurrent<P extends EventProcessor<any, any>>(processor: P, seq
  *
  * With {@link concurrent} the two must sequence events THE SAME WAY: a sequence
  * that runs side by side with another cannot be parked behind it.
+ *
+ * `laneOf` parks finer than the sequence. Each sequence divides into lanes, and
+ * a failing event parks only its own lane and what follows it there; the rest
+ * of its sequence goes on, still in log order. A lane is named by its sequence
+ * and its own key together (`["A","x"]`), so it never reaches across two
+ * sequences, whatever `laneOf` answers. Without it the lane is the sequence,
+ * named as the sequence alone.
  */
 export function deadLettering<P extends EventProcessor<any, any>>(
   processor: P,
   queue: SequencedDeadLetterQueue<TaskOf<P>>,
   sequenceOf: Sequence,
+  laneOf?: Sequence,
 ): P {
   sameSequence(processor, sequenceOf, "deadLettering")
-  return { ...processor, deadLetterQueue: queue, sequence: sequenceOf }
+  return { ...processor, deadLetterQueue: queue, sequence: sequenceOf, ...(laneOf ? { lane: laneOf } : {}) }
 }
 
 /**

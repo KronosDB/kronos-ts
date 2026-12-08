@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test"
 import { qn, emptyMetadata, type EventMessage } from "../../messaging/messages.js"
-import { batched, concurrent, deadLettering, eventProcessor, polling } from "../processor.js"
+import { batched, concurrent, deadLettering, eventProcessor, polling, segmented } from "../processor.js"
 import { runEventProcessor } from "../running-processor.js"
 import type { EventStore } from "../../event-sourcing/event-store.js"
 import { inMemoryTokenStore } from "../token-store.js"
@@ -16,7 +16,7 @@ import { inMemoryDeadLetterQueue } from "../dead-letter-queue.js"
 
 const EVENT_NAME = qn("test", "SomethingHappened")
 
-type Payload = { v: string; sequence: string; fail?: boolean; slow?: boolean }
+type Payload = { v: string; sequence: string; lane?: string; fail?: boolean; slow?: boolean }
 
 function makeEvent(payload: Payload, sequence: bigint): SequencedEvent {
   return {
@@ -197,6 +197,48 @@ describe("concurrent with deadLettering — the failing sequence parks, the othe
     const parked = await dlq.deadLetterSequence("park-one-sequence", "A")
     expect(parked.map((letter) => (letter.message.payload as Payload).v)).toEqual(["a1", "a2"])
     expect(await dlq.contains("park-one-sequence", "B")).toBe(false)
+  })
+
+  it("with lanes, parks only the failed event's lane: the rest of its sequence goes on, in log order", async () => {
+    const events = [
+      makeEvent({ v: "a1", sequence: "A", lane: "x", fail: true }, 0n),
+      makeEvent({ v: "a2", sequence: "A", lane: "y", slow: true }, 1n),
+      makeEvent({ v: "a3", sequence: "A", lane: "x" }, 2n),
+      makeEvent({ v: "a4", sequence: "A", lane: "y" }, 3n),
+      makeEvent({ v: "b1", sequence: "B", lane: "x" }, 4n),
+    ]
+    const log: string[] = []
+    const dlq = inMemoryDeadLetterQueue()
+    const byLane = (e: EventMessage) => (e.payload as Payload).lane ?? e.identifier
+    const processor = runEventProcessor({
+      processor: polling(deadLettering(concurrent(batched(base("park-one-lane", events), 10), bySequence), dlq, bySequence, byLane), 10),
+      handlers: [{ definition: recordingHandler(log, new Set(["never"])) }],
+    })
+
+    await processor.start()
+    await waitForPosition(processor, 5n)
+    processor.stop()
+
+    // A's lane y is not held up by lane x, and A still runs one event at a time: a4 starts after a2 ends.
+    expect(log.filter((line) => line.startsWith("end")).sort()).toEqual(["end a2", "end a4", "end b1"])
+    expect(log.indexOf("start a4")).toBeGreaterThan(log.indexOf("end a2"))
+    // The lane is named by its sequence and its own key, so lane x of A and lane x of B are never the same lane.
+    const parked = await dlq.deadLetterSequence("park-one-lane", JSON.stringify(["A", "x"]))
+    expect(parked.map((letter) => (letter.message.payload as Payload).v)).toEqual(["a1", "a3"])
+    expect(await dlq.contains("park-one-lane", JSON.stringify(["A", "y"]))).toBe(false)
+    expect(await dlq.contains("park-one-lane", JSON.stringify(["B", "x"]))).toBe(false)
+  })
+
+  it("takes lanes finer than the sequence it shares with concurrent and segmented", () => {
+    const byLane = (e: EventMessage) => (e.payload as Payload).lane ?? e.identifier
+    const processor = segmented(
+      concurrent(deadLettering(base("lanes-within", []), inMemoryDeadLetterQueue(), bySequence, byLane), bySequence),
+      4,
+      bySequence,
+    )
+    expect(processor.sequence).toBe(bySequence)
+    expect(processor.lane).toBe(byLane)
+    expect(processor.segments?.count).toBe(4)
   })
 
   it("refuses two different sequence functions on one processor", () => {

@@ -15,3 +15,13 @@ import type { EventMessage } from "../messaging/messages.js"
  * ```
  */
 export type Sequence = (event: EventMessage) => string
+
+/**
+ * A lane within a sequence, named by both: `["A","x"]`. Two lanes of different
+ * sequences never share a name, so parking one lane never reaches into another
+ * sequence, whatever `laneOf` answers.
+ */
+export const laneWithin =
+  (sequenceOf: Sequence, laneOf: Sequence): Sequence =>
+  (event) =>
+    JSON.stringify([sequenceOf(event), laneOf(event)])

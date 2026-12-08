@@ -637,7 +637,7 @@ polling(p, ms: number): EventProcessor<U>                       // look again ev
 //   `batched` and `polling` take anything with the field they set, so they tune a
 //   store's polling worker the same way: polling(batched(postgresSchedulingEventStore(…), 200), 250)
 concurrent(p: P, sequenceOf: Sequence): P                       // the batch's sequences side by side; one sequence in log order
-deadLettering(p: P, queue: SequencedDeadLetterQueue<U>, sequenceOf: Sequence): P   // park per sequence
+deadLettering(p: P, queue: SequencedDeadLetterQueue<U>, sequenceOf: Sequence, laneOf?: Sequence): P   // park per sequence, or per lane within it
 segmented(p: P, count: number, sequenceOf: Sequence): P         // start as `count` segments (a power of two)
 //   all five are generic identity over the processor value (`P extends EventProcessor`), so its log's type survives them
 //   pipe(eventProcessor(name, eventStore, tokenStore, unitOfWork), (p) => batched(p, 1000), (p) => concurrent(p, byAccount))
