@@ -1,5 +1,12 @@
 # @kronos-ts/postgres
 
+## 0.22.1
+
+### Patch Changes
+
+- Updated dependencies [b2cd3c5]
+  - @kronos-ts/core@0.14.0
+
 ## 0.22.0
 
 ### Minor Changes
