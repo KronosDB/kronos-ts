@@ -1,5 +1,12 @@
 # @kronos-ts/otlp
 
+## 0.7.9
+
+### Patch Changes
+
+- Updated dependencies [b2cd3c5]
+  - @kronos-ts/core@0.14.0
+
 ## 0.7.8
 
 ### Patch Changes
