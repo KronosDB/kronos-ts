@@ -9,7 +9,7 @@ import type { EventHandler } from "./handler.js"
 import type { MessageStream, SequencedEvent } from "./source.js"
 import type { UnitOfWork } from "../unit-of-work/unit-of-work.js"
 import type { DeadLetter } from "./dead-letter-queue.js"
-import type { Sequence } from "./sequence.js"
+import { laneWithin, type Sequence } from "./sequence.js"
 import { deadLetteringDelivery } from "./dead-lettering.js"
 import { type DeadLetterReprocessor, deadLetterReprocessor } from "./dead-letter-reprocessor.js"
 import {
@@ -112,7 +112,7 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
   options: RunEventProcessorOptions<U, E>,
 ): RunningProcessor {
   const { processor, handlers } = options
-  const { name, eventStore, tokenStore, unitOfWork: newUoW, deadLetterQueue, sequence, concurrent: sideBySide } = processor
+  const { name, eventStore, tokenStore, unitOfWork: newUoW, deadLetterQueue, sequence, lane, concurrent: sideBySide } = processor
   // `batched(p, n)` is n at the head and behind it; unwrapped, one at the head
   // and the larger batch only while behind. A retry is one either way.
   const batchSize = processor.batchSize ?? 1
@@ -136,7 +136,7 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
   // rejects the other combination at construction.
   const deadLetterDelivery =
     deadLetterQueue && sequence
-      ? deadLetteringDelivery({ queue: deadLetterQueue, processingGroup: name, sequence })
+      ? deadLetteringDelivery({ queue: deadLetterQueue, processingGroup: name, sequence: lane ? laneWithin(sequence, lane) : sequence })
       : undefined
 
   // Replays a parked letter through the handlers that have not handled it,
