@@ -559,6 +559,28 @@ One failure is a boot error rather than a silent no-op: a folded event sharing
 *no* tag key with the state, because that fold can never fire — it is a
 modelling mistake.
 
+**A case matches by name and version**, the rule `is()` applies. A state whose
+only case is the current `SaleRecorded` (2.0) passes a stored `SaleRecorded`
+1.0 by; it never sees a payload shaped for another version. A state that reads
+both names both, one case each, and when both versions hold the fields it reads
+the two cases can share one function typed on those fields:
+
+```ts
+const added = (s: Totals, { payload }: EventMessage<{ amount: number }>) => ({ total: s.total + payload.amount })
+
+const AllSales = state({
+  id: { registerId: z.string() },
+  tags: (id) => ({ registerId: id.registerId }),
+  evolve: [(): Totals => ({ total: 0 }), [SaleRecordedV1, added], [SaleRecorded, added]],
+})
+```
+
+The query asks for a type by name, so it asks for `fiscal.SaleRecorded` once and
+the log hands back every version; the fold drops the versions it names no case
+for. Where the new shape can be derived from the old one, an upcast is the
+other way: `upcastingEventStore` lifts the stored 1.0 to 2.0 before the fold, so
+the 2.0 case receives it and a 1.0 case would never fire.
+
 **Nothing names a state.** There is no `name` field: a state that caches its fold
 says *where* under `snapshot.key`, and diagnostics name a state by its process
 identity and the events it folds.
@@ -1087,6 +1109,11 @@ const balances = pipe(
   (p) => deadLettering(p, postgresDeadLetterQueue(pg), byAccount),
 )
 ```
+
+An event handler takes the events its descriptor names, by name and version,
+as a state's case does: a handler for `SaleRecorded` 2.0 is not handed a stored
+1.0. A processor reading both versions has a handler for each, and an upcast in
+the log hands the 2.0 handler the lifted events.
 
 ### Batches
 

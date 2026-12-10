@@ -151,15 +151,26 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
       })
     : undefined
 
-  const handlerMap = new Map<string, ProcessorHandlerEntry<U, E>[]>()
+  // The handlers by event name, then version. A handler takes the events its
+  // descriptor names, by name AND version, the rule `is()` applies: a handler
+  // for `X@2.0` is not handed a stored `X@1.0`. Reading both versions is two
+  // handlers, one per descriptor; an upcast that lifts `X@1.0` to `X@2.0` runs
+  // in the log, before this, so the `2.0` handler receives it.
+  const handlerMap = new Map<string, Map<string, ProcessorHandlerEntry<U, E>[]>>()
   for (const entry of handlers) {
-    const eventName = qualifiedNameToString(entry.definition.descriptor.name)
-    const bucket = handlerMap.get(eventName)
+    const { descriptor } = entry.definition
+    const eventName = qualifiedNameToString(descriptor.name)
+    let byVersion = handlerMap.get(eventName)
+    if (!byVersion) handlerMap.set(eventName, (byVersion = new Map()))
+    const bucket = byVersion.get(descriptor.version)
     if (bucket) bucket.push(entry)
-    else handlerMap.set(eventName, [entry])
+    else byVersion.set(descriptor.version, [entry])
   }
+  const handlersOf = (event: EventMessage) => handlerMap.get(qualifiedNameToString(event.name))?.get(event.version)
 
   // WHAT THE STORE IS ASKED FOR: the types somebody handles, and nothing else.
+  // A type is a name, so every version of it comes back, and the versions no
+  // handler names are dropped here.
   // The handlers are the whole truth about which events matter, so a store that
   // can filter (KronosDB does it on the server, Postgres in its WHERE clause)
   // never sends the rest. It is a request — `deliverEvent` still drops an event
@@ -167,7 +178,7 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
   const query: EventQuery | undefined = handlerMap.size > 0 ? { types: [...handlerMap.keys()] } : undefined
   const log = sharedStream(eventStore, { ...(query !== undefined ? { query } : {}), readAhead: replayBatchSize })
 
-  const handled = (event: EventMessage) => handlerMap.has(qualifiedNameToString(event.name))
+  const handled = (event: EventMessage) => handlersOf(event) !== undefined
   // Only events somebody handles are sequenced — the function is written for those.
   const hashOf = (event: EventMessage) => (sequenceOf === undefined ? 0 : sequenceHash(sequenceOf(event)))
 
@@ -681,8 +692,7 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
    */
   function deliverEvent(sequencedEvent: SequencedEvent, uow: U, replaying: boolean): Promise<void> | undefined {
     const event = sequencedEvent.event
-    const eventName = qualifiedNameToString(event.name)
-    const entries = handlerMap.get(eventName)
+    const entries = handlersOf(event)
     if (!entries || entries.length === 0) return undefined
 
     if (deadLetterDelivery) {
@@ -733,8 +743,7 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
   // letter (delivery is at-least-once → handlers must be idempotent).
   async function replayDeadLetter(letter: DeadLetter, uow: U): Promise<void> {
     const event = letter.message
-    const eventName = qualifiedNameToString(event.name)
-    const entries = handlerMap.get(eventName)
+    const entries = handlersOf(event)
     if (!entries || entries.length === 0) return
 
     const position =
