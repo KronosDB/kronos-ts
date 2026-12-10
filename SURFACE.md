@@ -202,6 +202,9 @@ is<D extends MessageDescriptor>(message: Message, descriptor: D): message is <th
   // ONE guard, all three kinds: kinds equal AND qualified names equal AND — for
   // an EVENT, the only kind carrying a version on the message — versions equal.
   // Narrows the payload via InferOutput off the descriptor's own schema.
+  // The same rule dispatches a stored event to a state's case and to an event
+  // handler: a case or handler for X@2.0 is not handed X@1.0. Reading both is
+  // one case or handler per version; an upcast lifts 1.0 to 2.0 before either.
   // tags: { key: (p) => string }  — record of extractors; keys ARE the tag keys
   // tags: { key: (payload, metadata) => string | string[] | undefined } — the only form;
   // keys ARE the tag keys, values fan out, an event's tags are a set

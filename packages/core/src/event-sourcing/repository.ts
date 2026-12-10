@@ -244,22 +244,48 @@ function capableOrThrow(
   return eventStore as SnapshotCapableEventStore
 }
 
-/** `state` after the evolver the state has for `event`, or as it was when it has none. */
+/**
+ * `state` after the evolver the state has for `event`, or as it was when it has none.
+ *
+ * A case matches an event by NAME AND VERSION, the rule `is()` applies: a
+ * state with a case for `X@2.0` and none for `X@1.0` passes a stored `X@1.0` by.
+ * A state that reads both versions names both, one case each. An upcast that
+ * lifts `X@1.0` to `X@2.0` runs before this, so the `2.0` case receives it.
+ *
+ * Of two cases for the same name and version, the first is the one that runs.
+ */
 export async function applyEvent<Id, S>(
   module: State<Id, S, any>,
   state: S,
   event: EventMessage,
 ): Promise<S> {
-  const eventType = qualifiedNameToString(event.name)
+  const evolve = casesOf(module.evolvers).get(qualifiedNameToString(event.name))?.get(event.version)
+  return evolve === undefined ? state : await evolve(state, event)
+}
 
-  for (const [descriptor, evolve] of module.evolvers) {
-    const evolverType = qualifiedNameToString(descriptor.name)
-    if (evolverType === eventType) {
-      return await evolve(state, event)
+type Evolve = (state: any, event: EventMessage) => any
+
+/**
+ * A state's cases by name, then version — built once per evolver list, so a
+ * fold looks each event up instead of scanning every case. Keyed on the list
+ * itself, which a spread of the state carries along.
+ */
+const casesByEvolvers = new WeakMap<object, ReadonlyMap<string, ReadonlyMap<string, Evolve>>>()
+
+function casesOf(evolvers: State<any, any, any>["evolvers"]): ReadonlyMap<string, ReadonlyMap<string, Evolve>> {
+  let cases = casesByEvolvers.get(evolvers)
+  if (cases === undefined) {
+    const byName = new Map<string, Map<string, Evolve>>()
+    for (const [descriptor, evolve] of evolvers) {
+      const name = qualifiedNameToString(descriptor.name)
+      let byVersion = byName.get(name)
+      if (byVersion === undefined) byName.set(name, (byVersion = new Map()))
+      if (!byVersion.has(descriptor.version)) byVersion.set(descriptor.version, evolve as Evolve)
     }
+    cases = byName
+    casesByEvolvers.set(evolvers, cases)
   }
-
-  return state
+  return cases
 }
 
 // ---------------------------------------------------------------------------

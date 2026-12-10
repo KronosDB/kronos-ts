@@ -361,7 +361,8 @@ function deriveQuery(
 
   // OVERRIDE: every record against every folded type, intersection not
   // consulted. Deliberately keeps the pre-granular behaviour.
-  const foldedTypes = evolvers.map(([descriptor]) => qualifiedNameToString(descriptor.name))
+  // A type is a name: two cases for two versions of one event ask for it once.
+  const foldedTypes = [...new Set(evolvers.map(([descriptor]) => qualifiedNameToString(descriptor.name)))]
   return (scope as ReadonlyArray<TagRecord>).map((tags) => ({ tags, types: foldedTypes }))
 }
 
@@ -401,6 +402,20 @@ const BOOT_PROBE_ID_VALUE = "kronos:boot-probe"
  * happened yet, so the identity is the only thing it can honestly know. An initial state
  * that does not care declines the argument by writing none — `() => ({ … })` is
  * assignable to `(id) => S`, which is why most folds never mention an id.
+ *
+ * A CASE MATCHES BY NAME AND VERSION, the rule `is()` applies. A state with a
+ * case for `X@2.0` and none for `X@1.0` passes a stored `X@1.0` by, so a fold
+ * that reads only the current shape names only the current descriptor. A fold
+ * that reads both names both, one case each; when both versions hold the fields
+ * it reads, the two cases can share one function typed on those fields:
+ *
+ * ```typescript
+ * const opened = (s: Totals, { payload }: EventMessage<{ amount: number }>) => ({ ...s, total: s.total + payload.amount })
+ * evolve: [() => ({ total: 0 }), [OrderPlacedV1, opened], [OrderPlaced, opened]]
+ * ```
+ *
+ * An upcast from `X@1.0` to `X@2.0` lifts stored events in the log, before the
+ * fold, so the `2.0` case receives them and a `1.0` case never fires.
  *
  * `tags` is plain data — the record the state is scoped by. The event-TYPE half
  * of the query is derived from the CASES — `evolve.slice(1)`, the initial state
@@ -476,12 +491,8 @@ export function state<
    * Its process identity plus the events it folds — which is what a reader
    * needs to find the definition, and is derived like everything else.
    */
-  const foldedTypes = evolvers.map(([descriptor]) =>
-    `${qualifiedNameToString(descriptor.name)}@${descriptor.version ?? "1.0"}`,
-  )
-  const label = foldedTypes.length === 0
-    ? identity
-    : `${identity} (folds ${foldedTypes.map((t) => t.split("@")[0]).join(", ")})`
+  const foldedNames = [...new Set(evolvers.map(([descriptor]) => qualifiedNameToString(descriptor.name)))]
+  const label = foldedNames.length === 0 ? identity : `${identity} (folds ${foldedNames.join(", ")})`
 
   /**
    * BOOT CHECK. The derivation's failure modes — an event type that never
