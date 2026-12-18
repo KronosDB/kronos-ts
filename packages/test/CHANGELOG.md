@@ -1,5 +1,12 @@
 # @kronos-ts/test
 
+## 0.10.2
+
+### Patch Changes
+
+- Updated dependencies [2972ccc]
+  - @kronos-ts/core@0.15.0
+
 ## 0.10.1
 
 ### Patch Changes

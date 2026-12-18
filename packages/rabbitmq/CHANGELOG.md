@@ -1,5 +1,12 @@
 # @kronos-ts/rabbitmq
 
+## 0.11.2
+
+### Patch Changes
+
+- Updated dependencies [2972ccc]
+  - @kronos-ts/core@0.15.0
+
 ## 0.11.1
 
 ### Patch Changes
