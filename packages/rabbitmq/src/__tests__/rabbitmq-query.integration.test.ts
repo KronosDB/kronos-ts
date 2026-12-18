@@ -1,3 +1,4 @@
+import assert from "node:assert/strict"
 import { afterAll, beforeAll, describe, expect, it } from "bun:test"
 import { z } from "zod"
 import { emptyMetadata, qn, send, subscriptionQuery, type UnitOfWork } from "@kronos-ts/core"
@@ -116,6 +117,38 @@ describe("RabbitMQ query transport integration", () => {
     }
   }
 
+  it("reports an unreachable owner and accepts a replacement connection", async () => {
+    const prefix = `kronos.it.${crypto.randomUUID()}`
+    const open = (id: string) => rabbitMqConnection(broker.url, {
+      serviceName: "watch", instanceId: id, topology: { prefix },
+    })
+    const emitter = await open("emitter")
+    const owner = await open("owner")
+    const record = { subId: "old", queryName: "watch", payload: {} }
+    try {
+      await owner.subscriberRegistry.claim(record)
+      await emitter.subscriberRegistry.synchronize!()
+      await owner.close()
+      await assert.rejects(emitter.subscriberRegistry.deliver({
+        kind: "update", subId: "old", update: 1,
+      }), /no longer reachable/)
+      const replacement = await open("replacement")
+      try {
+        let receive!: (id: string) => void
+        const received = new Promise<string>(resolve => { receive = resolve })
+        replacement.subscriberRegistry.setDeliverHandler(d => receive(d.subId))
+        await replacement.subscriberRegistry.claim({ ...record, subId: "new" })
+        await emitter.subscriberRegistry.synchronize!()
+        await emitter.subscriberRegistry.deliver({ kind: "update", subId: "new", update: 2 })
+        expect(await received).toBe("new")
+      } finally {
+        await replacement.close()
+      }
+    } finally {
+      await Promise.all([owner.close(), emitter.close()])
+    }
+  }, 20_000)
+
   it("routes a query to a remote handler and returns its result", async () => {
     const prefix = `kronos.it.${Date.now()}.query`
 
@@ -160,9 +193,6 @@ describe("RabbitMQ query transport integration", () => {
       )
 
       expect(await sub.initialResult).toBe("initial")
-
-      // Give RabbitMQ a moment to settle the queue bindings before the worker emits.
-      await new Promise((r) => setTimeout(r, 200))
 
       await send(caller.commandBus, PublishUpdate, { id: "x", value: "v-1" }, emptyMetadata())
       await send(caller.commandBus, PublishUpdate, { id: "y", value: "should-not-arrive" }, emptyMetadata())
@@ -225,9 +255,6 @@ describe("RabbitMQ query transport integration", () => {
         emptyMetadata(),
       )
       await Promise.all([subHi.initialResult, subLo.initialResult])
-
-      // Let the gossip claims propagate to the worker.
-      await new Promise((r) => setTimeout(r, 300))
 
       await send(caller.commandBus, PublishUpdate, { id: "ignored", value: "match-1" }, emptyMetadata())
       await send(caller.commandBus, PublishUpdate, { id: "ignored", value: "match-2" }, emptyMetadata())

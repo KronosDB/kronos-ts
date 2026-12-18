@@ -206,6 +206,17 @@ export function buildTokensTableDDL(tables: TableNames): string {
 );`
 }
 
+/** Membership includes idle nodes that own no tokens yet. */
+export function buildProcessorMembersDDL(tables: TableNames): string {
+  return `CREATE TABLE IF NOT EXISTS ${tables.tokens}_members (
+  processor_name VARCHAR(255) NOT NULL,
+  member_id VARCHAR(255) NOT NULL,
+  heartbeat TIMESTAMPTZ NOT NULL,
+  capacity INTEGER NOT NULL DEFAULT 1 CHECK (capacity > 0),
+  PRIMARY KEY (processor_name, member_id)
+);`
+}
+
 /**
  * Dead-letter table — shared across processors, partitioned by
  * `processing_group`.
@@ -281,6 +292,7 @@ export async function bootstrapSchema(
     buildScheduledEventsTableDDL(tables),
     buildScheduledEventsIndexesDDL(tables),
     buildTokensTableDDL(tables),
+    buildProcessorMembersDDL(tables),
     buildDeadLettersTableDDL(tables),
     buildDeadLettersIndexesDDL(tables),
   ]

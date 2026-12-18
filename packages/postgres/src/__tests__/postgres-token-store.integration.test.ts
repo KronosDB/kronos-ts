@@ -64,6 +64,16 @@ describe("postgresTokenStore", () => {
     expect(await store.fetchSegments("proc")).toEqual([0])
   })
 
+  it("a late initializer cannot grow a live or previously merged layout", async () => {
+    await store.initializeSegments("proc", 2)
+    await store.claimToken("proc", 0, "live")
+    await store.initializeSegments("proc", 8)
+    expect(await store.fetchSegments("proc")).toEqual([0, 1])
+    await store.deleteToken("proc", 1)
+    await store.initializeSegments("proc", 2)
+    expect(await store.fetchSegments("proc")).toEqual([0])
+  })
+
   it("initializeSegments creates one row per segment and is idempotent", async () => {
     await store.initializeSegments("proc", 3)
     await store.initializeSegments("proc", 3)
@@ -152,6 +162,14 @@ describe("postgresTokenStore", () => {
     await store.initializeSegments("proc", 3)
     await store.claimToken("proc", 1, "owner-a")
     expect(await store.fetchAvailableSegments("proc")).toEqual([0, 2])
+  })
+
+  it("refuses a stale merge deletion after ownership changes", async () => {
+    await store.claimToken("proc", 1, "a")
+    await store.releaseClaim("proc", 1, "a")
+    await store.claimToken("proc", 1, "b")
+    await expect(store.deleteToken("proc", 1, undefined, "a")).rejects.toBeInstanceOf(UnableToClaimTokenError)
+    expect(await store.fetchSegments("proc")).toEqual([1])
   })
 
   it("deleteToken removes the row", async () => {

@@ -77,6 +77,9 @@ export type TokenStore<U extends UnitOfWork = UnitOfWork> = {
     uow?: U,
   ) => Promise<TrackingToken | undefined>
 
+  /** A stale discovery must never recreate a segment deleted by a concurrent merge. */
+  claimExisting?: (name: string, segment: number, owner: string) => Promise<TrackingToken | undefined>
+
   /**
    * Extend the claim lease for a segment without processing.
    * Called periodically to prevent claim expiry during long batches.
@@ -103,7 +106,7 @@ export type TokenStore<U extends UnitOfWork = UnitOfWork> = {
   /**
    * Delete the token for a segment (e.g., after merging).
    */
-  deleteToken: (processorName: string, segment: number, uow?: U) => Promise<void>
+  deleteToken: (processorName: string, segment: number, uow?: U, owner?: string) => Promise<void>
 
   /**
    * How long a claim lasts without being renewed, in ms. A processor renews
@@ -112,6 +115,12 @@ export type TokenStore<U extends UnitOfWork = UnitOfWork> = {
    * the timeout it must beat. Absent: 10000.
    */
   readonly claimTimeoutMs?: number
+
+  /** Renew membership and return this node’s share of the current segments. */
+  readonly coordination?: {
+    quota(name: string, member: string, count: number): Promise<number>
+    leave(name: string, member: string): Promise<void>
+  }
 }
 
 /**
@@ -255,7 +264,10 @@ export function inMemoryTokenStore(claimTimeoutMs: number = 10000): TokenStore {
       return segments.sort((a, b) => a - b)
     },
 
-    async deleteToken(processorName, segment) {
+    async deleteToken(processorName, segment, _uow, owner) {
+      if (owner !== undefined && getEntry(processorName, segment)?.ownerId !== owner) {
+        throw new UnableToClaimTokenError(processorName, segment)
+      }
       entries.delete(key(processorName, segment))
     },
   }

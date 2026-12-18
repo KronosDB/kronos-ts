@@ -80,6 +80,69 @@ function busOver(params: {
 }
 
 describe("RabbitMQ query bus", () => {
+  it("waits for registration, answers locally and receives remote updates", async () => {
+    const mesh = createInProcessRegistryMesh()
+    const registry = mesh.join("caller")
+    const { transport, dispatched } = recordingTransport()
+    const local = localQueryBus(unitOfWork)
+    let release!: () => void
+    const ready = new Promise<void>(resolve => { release = resolve })
+    let called = false
+    const bus = localFirstQueryBus(busOver({ transport, localSegment: local,
+      subscriberRegistry: { ...registry, async claim(record) {
+        await ready
+        await registry.claim(record)
+      } },
+    }), local)
+    bus.subscribe("test.GetThing", async () => { called = true; return "snapshot" })
+    const sub = bus.subscriptionQuery({ kind: "query", identifier: "local-sub", name: GetThing.name,
+      payload: { id: "x" }, metadata: emptyMetadata(), timestamp: Date.now() })
+    await Promise.resolve()
+    expect(called).toBe(false)
+    release()
+    expect(await sub.initialResult).toBe("snapshot")
+    expect(dispatched).toHaveLength(0)
+    const emitter = busOver({ transport, subscriberRegistry: mesh.join("worker") })
+    await emitter.emitUpdate("test.GetThing", payloadEquals({ id: "x" }), "changed")
+    expect((await sub.updates[Symbol.asyncIterator]().next()).value).toBe("changed")
+    sub.close()
+  })
+
+  it("does not retry committed work or skip subsequent updates after a delivery failure", async () => {
+    const registry = createInProcessRegistryMesh().join("caller")
+    const attempts: string[] = []
+    const bus = busOver({ transport: recordingTransport().transport,
+      subscriberRegistry: { ...registry, async deliver(message) {
+        if (message.kind !== "update") return
+        attempts.push(String(message.update))
+        if (message.update === "first") throw new Error("owner disconnected")
+      } },
+    })
+    const sub = bus.subscriptionQuery({ kind: "query", identifier: "committed", name: GetThing.name,
+      payload: { id: "x" }, metadata: emptyMetadata(), timestamp: Date.now() })
+    await sub.initialResult
+    const uow = unitOfWork()
+    await uow.execute(async () => {
+      await bus.emitUpdate("test.GetThing", () => true, "first", uow)
+      await bus.emitUpdate("test.GetThing", () => true, "second", uow)
+      expect(attempts).toEqual([])
+    })
+    expect(attempts).toEqual(["first", "second"])
+    sub.close()
+  })
+
+  it("reports failed subscription deliveries to the emitter", async () => {
+    const registry = createInProcessRegistryMesh().join("caller")
+    const bus = busOver({ transport: recordingTransport().transport,
+      subscriberRegistry: { ...registry, async deliver() { throw new Error("transport lost") } },
+    })
+    const sub = bus.subscriptionQuery({ kind: "query", identifier: "failed-send", name: GetThing.name,
+      payload: { id: "x" }, metadata: emptyMetadata(), timestamp: Date.now() })
+    await sub.initialResult
+    await expect(bus.emitUpdate("test.GetThing", () => true, "changed")).rejects.toThrow("transport lost")
+    sub.close()
+  })
+
   it("asks a co-located handler under localFirstQueryBus", async () => {
     const { transport, dispatched } = recordingTransport()
     const local = localQueryBus(unitOfWork)

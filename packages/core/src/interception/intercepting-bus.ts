@@ -100,8 +100,8 @@ export function interceptingQueryBus<B extends QueryBus<any>>(
     // added nothing — `B` in, `B` out either way.
     ...(typeof capable.subscriptionQuery === "function"
       ? {
-          subscriptionQuery: (message: QueryMessage, bufferSize?: number): SubscriptionQueryResult =>
-            capable.subscriptionQuery!(intercept(message), bufferSize),
+          subscriptionQuery: (message: QueryMessage, bufferSize?: number, initialQuery?: (message: QueryMessage) => Promise<unknown>): SubscriptionQueryResult =>
+            capable.subscriptionQuery!(intercept(message), bufferSize, initialQuery),
         }
       : {}),
     ...(typeof capable.subscribeToUpdates === "function"

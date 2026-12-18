@@ -127,6 +127,7 @@ export {
   buildScheduledEventsTableDDL,
   buildScheduledEventsIndexesDDL,
   buildTokensTableDDL,
+  buildProcessorMembersDDL,
   buildDeadLettersTableDDL,
   buildDeadLettersIndexesDDL,
   DEFAULT_TABLE_NAMES,

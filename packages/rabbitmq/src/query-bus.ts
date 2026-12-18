@@ -1,7 +1,6 @@
 import {
   applySubscriptionFilter,
   qualifiedNameToString,
-  runAfterCommitOrImmediately,
   updateHandler,
   subscriptionInitialResult,
   type QueryBus,
@@ -136,7 +135,7 @@ export function rabbitMqQueryBus<U extends UnitOfWork = UnitOfWork>(
     message: QueryMessage,
     bufferSize?: number,
     onClose?: () => void,
-  ): UpdateHandler & { iterable: AsyncIterable<unknown> } {
+  ) {
     const subId = message.identifier
     if (localOwnedHandlers.has(subId)) {
       throw new Error(`Subscription query already registered for identifier "${subId}"`)
@@ -145,16 +144,12 @@ export function rabbitMqQueryBus<U extends UnitOfWork = UnitOfWork>(
     const handler = updateHandler(message, bufferSize, () => { unregisterSubscription(message); onClose?.() })
     localOwnedHandlers.set(subId, handler)
 
-    if (registry) {
-      void registry
-        .claim({
-          subId,
-          queryName: qualifiedNameToString(message.name),
-          payload: message.payload,
-        })
-        .catch((error) => handler.completeExceptionally(error instanceof Error ? error : new Error(String(error))))
-    }
-    return handler
+    const ready = registry?.claim({
+      subId,
+      queryName: qualifiedNameToString(message.name),
+      payload: message.payload,
+    }) ?? Promise.resolve()
+    return { handler, ready }
   }
 
   function unregisterSubscription(message: QueryMessage): void {
@@ -166,6 +161,39 @@ export function rabbitMqQueryBus<U extends UnitOfWork = UnitOfWork>(
     if (registry) {
       void registry.release(subId).catch(() => {})
     }
+  }
+
+  // The unit of work runs hooks in registration order. Once the transaction
+  // has committed, propagating a transport error would retry committed work.
+  async function afterCommit(uow: UnitOfWork | undefined, send: () => Promise<void>) {
+    if (!uow || uow.closed) return send()
+    uow.onAfterCommit(async () => {
+      try {
+        await send()
+      } catch (error) {
+        console.warn("RabbitMQ subscription delivery failed after commit", error)
+      }
+    })
+  }
+
+  async function distribute(
+    target: DistributedSubscriberRegistry,
+    queryName: string,
+    filter: SubscriptionFilter | undefined,
+    delivery: (subId: string) => SubscriptionDelivery,
+  ) {
+    await target.synchronize?.()
+    const matches = [...target.records()].filter(record =>
+      record.queryName === queryName && (!filter || applySubscriptionFilter(filter, record.payload)))
+    // A disconnected owner must not prevent healthy subscribers receiving
+    // the same update. Bound the outstanding broker confirmations.
+    const failures: unknown[] = []
+    for (let i = 0; i < matches.length; i += 64) {
+      const results = await Promise.allSettled(matches.slice(i, i + 64).map(record => target.deliver(delivery(record.subId))))
+      for (const result of results) if (result.status === "rejected") failures.push(result.reason)
+    }
+    if (failures.length === 1) throw failures[0]
+    if (failures.length) throw new AggregateError(failures, "Subscription deliveries failed")
   }
 
   const bus: SubscriptionCapableQueryBus<U> = {
@@ -207,13 +235,15 @@ export function rabbitMqQueryBus<U extends UnitOfWork = UnitOfWork>(
     subscriptionQuery(
       unstamped: QueryMessage,
       bufferSize?: number,
+      initialQuery = bus.query,
     ): SubscriptionQueryResult {
       const message = { ...unstamped, timestamp: unstamped.timestamp ?? Date.now() }
       let closeInitial = () => {}
-      const handler = registerSubscription(message, bufferSize, () => closeInitial())
-      // Through `bus.query`, so the initial result goes over the broker as a
-      // plain query does.
-      const initial = subscriptionInitialResult(bus.query(message), (error) => handler.completeExceptionally(error))
+      const { handler, ready } = registerSubscription(message, bufferSize, () => closeInitial())
+      const initial = subscriptionInitialResult(ready.then(() => {
+        if (!handler.active) throw new UnavailableError("Subscription closed before registration")
+        return initialQuery(message)
+      }), (error) => handler.completeExceptionally(error))
       closeInitial = initial.close
       return {
         initialResult: initial.initialResult,
@@ -227,7 +257,8 @@ export function rabbitMqQueryBus<U extends UnitOfWork = UnitOfWork>(
       bufferSize?: number,
     ): AsyncIterable<unknown> & { close(): void } {
       const message = { ...unstamped, timestamp: unstamped.timestamp ?? Date.now() }
-      const handler = registerSubscription(message, bufferSize)
+      const { handler, ready } = registerSubscription(message, bufferSize)
+      void ready.catch(error => handler.completeExceptionally(error))
       return {
         [Symbol.asyncIterator]: () => handler.iterable[Symbol.asyncIterator](),
         close: () => unregisterSubscription(message),
@@ -240,14 +271,9 @@ export function rabbitMqQueryBus<U extends UnitOfWork = UnitOfWork>(
       update: unknown,
       uow?: UnitOfWork,
     ): Promise<void> {
-      runAfterCommitOrImmediately(() => {
+      return afterCommit(uow, async () => {
         if (registry) {
-          for (const record of registry.records()) {
-            if (record.queryName !== queryName) continue
-            if (!applySubscriptionFilter(filter, record.payload)) continue
-            void registry.deliver({ kind: "update", subId: record.subId, update }).catch(() => {})
-          }
-          return
+          return distribute(registry, queryName, filter, subId => ({ kind: "update", subId, update }))
         }
 
         // No registry: filter and offer against this process's subscribers.
@@ -266,7 +292,7 @@ export function rabbitMqQueryBus<U extends UnitOfWork = UnitOfWork>(
             localOwnedHandlers.delete(id)
           }
         }
-      }, uow)
+      })
     },
 
     async completeSubscription(
@@ -274,14 +300,9 @@ export function rabbitMqQueryBus<U extends UnitOfWork = UnitOfWork>(
       filter?: SubscriptionFilter,
       uow?: UnitOfWork,
     ): Promise<void> {
-      runAfterCommitOrImmediately(() => {
+      return afterCommit(uow, async () => {
         if (registry) {
-          for (const record of registry.records()) {
-            if (record.queryName !== queryName) continue
-            if (filter && !applySubscriptionFilter(filter, record.payload)) continue
-            void registry.deliver({ kind: "complete", subId: record.subId }).catch(() => {})
-          }
-          return
+          return distribute(registry, queryName, filter, subId => ({ kind: "complete", subId }))
         }
 
         for (const [id, handler] of localOwnedHandlers) {
@@ -291,7 +312,7 @@ export function rabbitMqQueryBus<U extends UnitOfWork = UnitOfWork>(
           handler.complete()
           localOwnedHandlers.delete(id)
         }
-      }, uow)
+      })
     },
 
     async completeSubscriptionExceptionally(
@@ -300,21 +321,9 @@ export function rabbitMqQueryBus<U extends UnitOfWork = UnitOfWork>(
       filter?: SubscriptionFilter,
       uow?: UnitOfWork,
     ): Promise<void> {
-      runAfterCommitOrImmediately(() => {
+      return afterCommit(uow, async () => {
         if (registry) {
-          const serialized = serializeError(error)
-          for (const record of registry.records()) {
-            if (record.queryName !== queryName) continue
-            if (filter && !applySubscriptionFilter(filter, record.payload)) continue
-            void registry
-              .deliver({
-                kind: "completeExceptionally",
-                subId: record.subId,
-                error: serialized,
-              })
-              .catch(() => {})
-          }
-          return
+          return distribute(registry, queryName, filter, subId => ({ kind: "completeExceptionally", subId, error: serializeError(error) }))
         }
 
         for (const [id, handler] of localOwnedHandlers) {
@@ -324,7 +333,7 @@ export function rabbitMqQueryBus<U extends UnitOfWork = UnitOfWork>(
           handler.completeExceptionally(error)
           localOwnedHandlers.delete(id)
         }
-      }, uow)
+      })
     },
   }
 

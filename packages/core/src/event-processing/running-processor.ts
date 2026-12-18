@@ -128,7 +128,8 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
   const sequenceOf = processor.segments?.sequenceOf
   // Who this node is to the token store. One per running processor: two in one
   // process are two claimants, exactly as two processes would be.
-  const owner = generateIdentifier()
+  let owner = generateIdentifier()
+  let participating = false
 
   // With a queue configured, handler failures are caught and parked (not
   // propagated), so the batch commits and the token advances past the poison
@@ -196,6 +197,7 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
   let claimError: Error | undefined
   let stopping: Promise<void> = Promise.resolve()
   const workers = new Map<number, Worker>()
+  const draining = new Map<number, Promise<void>>()
   // How the segments stood when the processor last stopped — what `status()`
   // reports until it runs again.
   let parked: SegmentStatus[] = []
@@ -220,25 +222,60 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
 
   /** Renew what this node holds, and claim what is free, for run `r`. */
   async function claimRound(r: number) {
-    for (const worker of [...workers.values()]) await worker.renew()
+    await Promise.all([...workers.values()].map(worker => worker.renew()))
+    if (!current(r)) return
     const segments = await segmentsNow()
+    let quota = segments.length
+    if (tokenStore.coordination && segments.length > 1) {
+      participating = true
+      quota = await tokenStore.coordination.quota(name, owner, segments.length)
+    } else if (participating) {
+      await tokenStore.coordination?.leave(name, owner)
+      participating = false
+    }
+    if (!current(r)) return
+    // Drain surplus workers before releasing their claims. Retain the oldest
+    // assignments so a stable fleet does not reshuffle on each heartbeat.
+    const surplus = [...workers.entries()].slice(quota)
+    for (const [id] of surplus) {
+      workers.delete(id)
+      known.delete(id)
+    }
+    for (const [id, worker] of surplus) {
+      const drain = worker.stop(true)
+        .catch(error => console.error("Could not release segment", name, id, error))
+        .finally(() => draining.delete(id))
+      draining.set(id, drain)
+    }
+    if (workers.size >= quota || !current(r)) return
     const available = new Set(await tokenStore.fetchAvailableSegments(name))
-    for (const segment of segments) {
+    const pending = new Map<number, TrackingToken | undefined>()
+    try {
+      for (const segment of segments) {
+        if (!current(r) || workers.size + pending.size >= quota) break
+        if (workers.has(segment.id) || draining.has(segment.id) || !available.has(segment.id)) continue
+        if ((releasedUntil.get(segment.id) ?? 0) > Date.now()) continue
+        try {
+          const stored = tokenStore.claimExisting
+            ? await tokenStore.claimExisting(name, segment.id, owner)
+            : await tokenStore.claimToken(name, segment.id, owner)
+          pending.set(segment.id, stored)
+        } catch (error) {
+          if (!isUnableToClaimToken(error)) throw error
+        }
+      }
+      if (!current(r) || !pending.size) return
+      // Reconstruct masks once after claiming. A split or merge between
+      // discovery and acquisition can change the range owned by a given id.
+      const topology = tokenStore.claimExisting ? await segmentsNow() : segments
       if (!current(r)) return
-      if (workers.has(segment.id) || !available.has(segment.id)) continue
-      if ((releasedUntil.get(segment.id) ?? 0) > Date.now()) continue
-      let stored: TrackingToken | undefined
-      try {
-        stored = await tokenStore.claimToken(name, segment.id, owner)
-      } catch (error) {
-        if (isUnableToClaimToken(error)) continue
-        throw error
+      for (const segment of topology) {
+        if (!pending.has(segment.id)) continue
+        workers.set(segment.id, startWorker(segment, pending.get(segment.id)))
+        pending.delete(segment.id)
       }
-      if (!current(r)) {
-        await tokenStore.releaseClaim(name, segment.id, owner)
-        return
-      }
-      workers.set(segment.id, startWorker(segment, stored))
+    } finally {
+      await Promise.all([...pending.keys()].map(id => tokenStore.releaseClaim(name, id, owner)))
     }
   }
 
@@ -272,15 +309,26 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
     claiming = tracked
   }
 
+  // Discovery precedes claiming. A competing operation may have changed
+  // a range in between, even when its original segment id still exists.
+  async function checkLayout(expected: Segment[]) {
+    const current = new Map((await segmentsNow()).map(s => [s.id, s.mask]))
+    if (expected.some(s => current.get(s.id) !== s.mask)) {
+      throw new Error(`Processor "${name}": segment layout changed during the operation, retry it`)
+    }
+  }
+
   /** Take a segment for an operation on it: from the worker handling it, or by claiming it. */
   async function holdForOperation(id: number): Promise<"held" | "claimed"> {
+    await draining.get(id)
     const worker = workers.get(id)
     if (worker !== undefined) {
       workers.delete(id)
       await worker.stop(false)
       return "held"
     }
-    await tokenStore.claimToken(name, id, owner)
+    if (tokenStore.claimExisting) await tokenStore.claimExisting(name, id, owner)
+    else await tokenStore.claimToken(name, id, owner)
     return "claimed"
   }
 
@@ -341,6 +389,7 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
     /** Another node holds the claim now: stop handling this segment. */
     function lose() {
       if (!active) return
+      clearInterval(heartbeat)
       active = false
       cancelScheduledPoll()
       stream?.close()
@@ -375,6 +424,17 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
         else await write(token)
       }
     }
+
+    // Keep an in-flight batch leased even during a drain. The checkpoint
+    // remains fenced and advances only with the projection transaction.
+    let extending: Promise<void> | undefined
+    const heartbeat = setInterval(() => {
+      if (!processing || extending) return
+      extending = tokenStore.extendClaim(name, segment.id, owner)
+        .catch(error => console.error("Could not renew in-flight segment", name, segment.id, error))
+        .finally(() => { extending = undefined })
+    }, claimIntervalMs)
+    heartbeat.unref?.()
 
     function poll() {
       if (!active || processing) return
@@ -577,7 +637,7 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
         ...(lastError !== undefined ? { error: lastError } : {}),
       }),
       async renew() {
-        // A batch in flight renews the claim with its own write.
+        // In-flight batches have an independent lease heartbeat.
         if (!active || processing) return
         // A WRITE, not `extendClaim`: the fenced write refuses a node that lost
         // its claim, where an extension would quietly match nothing — and a
@@ -601,6 +661,9 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
         stream?.close()
         stream = null
         await inFlight
+        clearInterval(heartbeat)
+        await extending
+        await renewing
         try {
           if (unwritten) await write(token)
           if (release) await tokenStore.releaseClaim(name, segment.id, owner)
@@ -798,6 +861,7 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
       if (isRunning) return
       await stopping
       if (isRunning) return
+      owner = generateIdentifier()
       isRunning = true
       const r = ++run
       claimError = undefined
@@ -823,13 +887,23 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
       const held = [...workers.values()]
       parked = held.map((w) => w.status())
       workers.clear()
-      // A stop joins the one still in flight. A second stop holds no workers of
-      // its own, and a start or reset that waited only for it would claim while
-      // the first stop's releases are still on their way: one landing after
-      // that claim, under the same owner, would take it away again. That stop's
-      // failure was its own caller's to handle, so only its end is waited for.
+      // A failed release must not let shutdown race another worker's
+      // transaction, or prevent removal of this member from the fleet.
       const previous = stopping.catch(() => undefined)
-      stopping = Promise.all([previous, claiming, ...held.map((w) => w.stop(true))]).then(() => undefined)
+      const releases = [previous, claiming, ...draining.values(), ...held.map(w => w.stop(true))]
+      stopping = Promise.allSettled(releases).then(async results => {
+        const errors = results.flatMap(result => result.status === "rejected" ? [result.reason] : [])
+        if (participating) {
+          participating = false
+          try {
+            await tokenStore.coordination?.leave(name, owner)
+          } catch (error) {
+            errors.push(error)
+          }
+        }
+        if (errors.length === 1) throw errors[0]
+        if (errors.length) throw new AggregateError(errors, `Could not stop processor "${name}" cleanly`)
+      })
       return stopping
     },
 
@@ -851,7 +925,8 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
       try {
         for (const { id } of segments) {
           try {
-            await tokenStore.claimToken(name, id, owner)
+            if (tokenStore.claimExisting) await tokenStore.claimExisting(name, id, owner)
+            else await tokenStore.claimToken(name, id, owner)
           } catch (error) {
             if (!isUnableToClaimToken(error)) throw error
             throw new Error(
@@ -861,6 +936,8 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
           }
           claimed.push(id)
         }
+
+        await checkLayout(segments)
 
         // ONE unit of work: what `reset` clears and the tokens that make the
         // processor fold it again commit together, and a `reset` that throws
@@ -899,7 +976,9 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
       if (worker === undefined) return
       workers.delete(id)
       known.delete(id)
-      await worker.stop(true)
+      const drain = worker.stop(true).finally(() => draining.delete(id))
+      draining.set(id, drain)
+      await drain
     },
 
     async splitSegment(id: number) {
@@ -915,6 +994,7 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
       const how = await holdForOperation(id)
       let token: TrackingToken | undefined
       try {
+        await checkLayout([segment])
         const uow = newUoW()
         await uow.execute(async () => {
           token = await tokenStore.get(name, id, uow)
@@ -923,7 +1003,9 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
           }
           await tokenStore.claimToken(name, second.id, owner, uow)
           uow.onPrepareCommit(async () => {
-            await tokenStore.store(name, second.id, token ?? globalSequenceToken(0n), uow, owner)
+            const position = token ?? globalSequenceToken(0n)
+            await tokenStore.store(name, id, position, uow, owner)
+            await tokenStore.store(name, second.id, position, uow, owner)
           })
         })
       } catch (error) {
@@ -954,6 +1036,7 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
       try {
         held.push([segment, await holdForOperation(segment.id)])
         held.push([partner, await holdForOperation(partner.id)])
+        await checkLayout([segment, partner])
         const keep = Math.min(segment.id, partner.id)
         const drop = Math.max(segment.id, partner.id)
         const merged: Segment = { id: keep, mask: segment.mask >>> 1 }
@@ -977,7 +1060,7 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
           ])
           uow.onPrepareCommit(async () => {
             await tokenStore.store(name, keep, token!, uow, owner)
-            await tokenStore.deleteToken(name, drop, uow)
+            await tokenStore.deleteToken(name, drop, uow, owner)
           })
         })
         known.delete(drop)
