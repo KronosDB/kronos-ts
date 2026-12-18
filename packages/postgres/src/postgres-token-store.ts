@@ -33,6 +33,10 @@ export type PostgresTokenStoreOptions = {
    * renew their claims every half of it.
    */
   readonly claimTimeoutMs?: number
+  /** Disable cooperative redistribution for manually managed fleets. */
+  readonly balancing?: boolean
+  /** Relative share of segments for this replica. Defaults to 1. */
+  readonly capacity?: number
 }
 
 /** The two operations both a pool and a transaction answer. */
@@ -47,8 +51,29 @@ type TokenRow = QueryRow & {
   owner: string | null
 }
 
-function nowIso(): string {
-  return new Date().toISOString()
+// Keep the existing sortable ISO text format, using one clock across hosts.
+const iso = (time: string) => `to_char((${time}) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`
+const now = iso("clock_timestamp()")
+const cutoff = (parameter: string) => iso(`clock_timestamp() - ${parameter}::double precision * interval '1 millisecond'`)
+
+// Largest remainders allocate every segment. Prefer a replica already
+// holding the extra segment on a tie, then use a stable identifier.
+export function segmentQuota(
+  members: ReadonlyArray<{ member_id: string; capacity: number; held: number }>,
+  member: string,
+  count: number,
+): number {
+  const total = members.reduce((sum, m) => sum + m.capacity, 0)
+  let extras = count
+  const shares = members.map(({ member_id, capacity, held }) => {
+    const numerator = count * capacity
+    const base = Math.floor(numerator / total)
+    extras -= base
+    return { id: member_id, base, remainder: numerator % total, keep: Number(held > base) }
+  })
+  shares.sort((a, b) => b.remainder - a.remainder || b.keep - a.keep || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  const index = shares.findIndex(m => m.id === member)
+  return index < 0 ? 0 : shares[index]!.base + Number(index < extras)
 }
 
 export function postgresTokenStore(
@@ -57,6 +82,10 @@ export function postgresTokenStore(
 ): TokenStore<UnitOfWork> {
   const table = pg.tables.tokens
   const claimTimeoutMs = options.claimTimeoutMs ?? 10000
+  const capacity = options.capacity ?? 1
+  if (!Number.isInteger(capacity) || capacity < 1 || capacity > 2147483647) {
+    throw new RangeError("capacity must be a positive PostgreSQL integer")
+  }
 
   /**
    * The writer for one call: the unit of work's transaction when it has one,
@@ -107,7 +136,46 @@ export function postgresTokenStore(
     return rows[0]
   }
 
+  const members = `${table}_members`
+  const coordination = {
+    async quota(name: string, member: string, count: number) {
+      // A data-modifying CTE sees the pre-write snapshot. Include our own
+      // RETURNING row explicitly. Clean up expired peers only when observed.
+      const rows = await pg.query<{ member_id: string; capacity: number; held: number; expired: boolean }>(
+        `WITH self AS (
+           INSERT INTO ${members} (processor_name, member_id, heartbeat, capacity)
+           VALUES ($1, $2, clock_timestamp(), $3)
+           ON CONFLICT (processor_name, member_id) DO UPDATE
+             SET heartbeat = clock_timestamp(), capacity = EXCLUDED.capacity
+           RETURNING member_id, capacity
+         ), live AS (
+           SELECT member_id, capacity, false AS expired FROM self
+           UNION ALL
+           SELECT member_id, capacity, heartbeat < statement_timestamp() - $4::double precision * interval '1 millisecond'
+           FROM ${members} WHERE processor_name = $1 AND member_id <> $2
+         )
+         SELECT l.member_id, l.capacity, l.expired, count(t.segment)::integer AS held
+         FROM live l LEFT JOIN ${table} t ON t.processor_name = $1 AND t.owner = l.member_id
+         GROUP BY l.member_id, l.capacity, l.expired`,
+        [name, member, capacity, claimTimeoutMs],
+      )
+      const live = rows.filter(row => !row.expired)
+      if (live.length !== rows.length) {
+        await pg.query(
+          `DELETE FROM ${members} WHERE processor_name = $1 AND member_id <> $2
+           AND heartbeat < statement_timestamp() - $3::double precision * interval '1 millisecond'`,
+          [name, member, claimTimeoutMs],
+        )
+      }
+      return segmentQuota(live, member, count)
+    },
+    async leave(name: string, member: string) {
+      await pg.query(`DELETE FROM ${members} WHERE processor_name = $1 AND member_id = $2`, [name, member])
+    },
+  }
+
   return {
+    ...(options.balancing === false ? {} : { coordination }),
     claimTimeoutMs,
     async store(processorName, segment, token, uow, owner) {
       const { type, data } = serializeTokenData(token)
@@ -115,10 +183,10 @@ export function postgresTokenStore(
         // FENCED: only while this owner holds the claim. The row lock this
         // UPDATE takes serialises it against a claim by another node.
         const written = await (await sql(uow)).query(
-          `UPDATE ${table} SET token_type = $3, token = $4, timestamp = $5
-            WHERE processor_name = $1 AND segment = $2 AND owner = $6
+          `UPDATE ${table} SET token_type = $3, token = $4, timestamp = ${now}
+            WHERE processor_name = $1 AND segment = $2 AND owner = $5
             RETURNING segment`,
-          [processorName, segment, type, data, nowIso(), owner],
+          [processorName, segment, type, data, owner],
         )
         if (written.length === 0) {
           throw new UnableToClaimTokenError(processorName, segment, "the claim is no longer held")
@@ -127,12 +195,12 @@ export function postgresTokenStore(
       }
       await (await sql(uow)).query(
         `INSERT INTO ${table} (processor_name, segment, mask, token_type, token, timestamp, owner)
-         VALUES ($1, $2, 0, $3, $4, $5, NULL)
+         VALUES ($1, $2, 0, $3, $4, ${now}, NULL)
          ON CONFLICT (processor_name, segment) DO UPDATE
            SET token_type = EXCLUDED.token_type,
                token      = EXCLUDED.token,
                timestamp  = EXCLUDED.timestamp`,
-        [processorName, segment, type, data, nowIso()],
+        [processorName, segment, type, data],
       )
     },
 
@@ -142,14 +210,20 @@ export function postgresTokenStore(
 
     async initializeSegments(processorName, segmentCount, uow) {
       const handle = await sql(uow)
-      for (let i = 0; i < segmentCount; i++) {
-        await handle.query(
-          `INSERT INTO ${table} (processor_name, segment, mask, token_type, token, timestamp, owner)
-           VALUES ($1, $2, 0, NULL, NULL, NULL, NULL)
-           ON CONFLICT (processor_name, segment) DO NOTHING`,
-          [processorName, i],
-        )
-      }
+      // Only the transaction that creates the root can choose the layout.
+      // A late starter may have seen an empty table before a peer initialized
+      // or merged it. Adding just the missing ids would change live masks.
+      await handle.query(
+        `WITH root AS (
+           INSERT INTO ${table} (processor_name, segment)
+           SELECT $1::varchar, 0 WHERE $2::integer > 0
+           ON CONFLICT (processor_name, segment) DO NOTHING
+           RETURNING processor_name
+         )
+         INSERT INTO ${table} (processor_name, segment)
+         SELECT processor_name, id FROM root CROSS JOIN generate_series(1, $2::integer - 1) AS id`,
+        [processorName, segmentCount],
+      )
     },
 
     async claimToken(processorName, segment, ownerId, uow) {
@@ -158,25 +232,34 @@ export function postgresTokenStore(
       // the row lock, so of several owners claiming at once exactly one gets a
       // row back. A read followed by a write let every one of them through.
       // Free and stale mean what `fetchAvailableSegments` says they mean.
-      const now = Date.now()
       const rows = await (await sql(uow)).query<TokenRow>(
         `INSERT INTO ${table} AS t (processor_name, segment, mask, token_type, token, timestamp, owner)
-         VALUES ($1, $2, 0, NULL, NULL, $3, $4)
+         VALUES ($1, $2, 0, NULL, NULL, ${now}, $3)
          ON CONFLICT (processor_name, segment) DO UPDATE
            SET owner = EXCLUDED.owner, timestamp = EXCLUDED.timestamp
-           WHERE t.owner IS NULL OR t.owner = EXCLUDED.owner OR t.timestamp IS NULL OR t.timestamp < $5
+           WHERE t.owner IS NULL OR t.owner = EXCLUDED.owner OR t.timestamp IS NULL OR t.timestamp < ${cutoff("$4")}
          RETURNING t.token_type, t.token, t.timestamp, t.owner`,
-        [processorName, segment, new Date(now).toISOString(), ownerId, new Date(now - claimTimeoutMs).toISOString()],
+        [processorName, segment, ownerId, claimTimeoutMs],
       )
       if (rows.length === 0) throw new UnableToClaimTokenError(processorName, segment)
       return readToken(rows[0])
     },
 
+    async claimExisting(name, segment, owner) {
+      const rows = await pg.query<TokenRow>(
+        `UPDATE ${table} SET owner = $3, timestamp = ${now}
+         WHERE processor_name = $1 AND segment = $2
+           AND (owner IS NULL OR timestamp < ${cutoff("$4")})
+         RETURNING token_type, token, timestamp, owner`, [name, segment, owner, claimTimeoutMs])
+      if (!rows.length) throw new UnableToClaimTokenError(name, segment)
+      return readToken(rows[0])
+    },
+
     async extendClaim(processorName, segment, ownerId, uow) {
       await (await sql(uow)).query(
-        `UPDATE ${table} SET timestamp = $4
+        `UPDATE ${table} SET timestamp = ${now}
           WHERE processor_name = $1 AND segment = $2 AND owner = $3`,
-        [processorName, segment, ownerId, nowIso()],
+        [processorName, segment, ownerId],
       )
     },
 
@@ -200,21 +283,20 @@ export function postgresTokenStore(
       // Same cutoff rule as claimToken: unowned, or owned by a claim whose
       // heartbeat has gone stale. The ISO-8601 `timestamp` column compares
       // lexicographically in exactly chronological order.
-      const cutoff = new Date(Date.now() - claimTimeoutMs).toISOString()
       const rows = await (await sql(uow)).query<{ segment: number | string }>(
         `SELECT segment FROM ${table}
-          WHERE processor_name = $1 AND (owner IS NULL OR timestamp < $2)
+          WHERE processor_name = $1 AND (owner IS NULL OR timestamp < ${cutoff("$2")})
           ORDER BY segment`,
-        [processorName, cutoff],
+        [processorName, claimTimeoutMs],
       )
       return rows.map((r) => Number(r.segment))
     },
 
-    async deleteToken(processorName, segment, uow) {
-      await (await sql(uow)).query(`DELETE FROM ${table} WHERE processor_name = $1 AND segment = $2`, [
-        processorName,
-        segment,
-      ])
+    async deleteToken(processorName, segment, uow, owner) {
+      const deleted = await (await sql(uow)).query(
+        `DELETE FROM ${table} WHERE processor_name = $1 AND segment = $2
+         AND ($3::text IS NULL OR owner = $3) RETURNING segment`, [processorName, segment, owner ?? null])
+      if (owner !== undefined && !deleted.length) throw new UnableToClaimTokenError(processorName, segment)
     },
   }
 }

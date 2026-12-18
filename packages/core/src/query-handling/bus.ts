@@ -59,6 +59,7 @@ export type SubscriptionBusCapability = {
   subscriptionQuery(
     message: QueryMessage,
     bufferSize?: number,
+    initialQuery?: (message: QueryMessage) => Promise<unknown>,
   ): SubscriptionQueryResult
 
   /**

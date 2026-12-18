@@ -294,6 +294,27 @@ describe("segmented", () => {
     inOrderPerAccount(seen)
   })
 
+  it("waits for other releases and leaves membership even if one release fails", async () => {
+    const order: string[] = []
+    const tokens = inMemoryTokenStore()
+    const processor = node("a", growingLog(), {
+      ...tokens,
+      coordination: {
+        async quota() { return 2 },
+        async leave() { order.push("left") },
+      },
+      async releaseClaim(name, id, owner) {
+        if (id === 0) throw new Error("release failed")
+        await new Promise(resolve => setTimeout(resolve, 10))
+        await tokens.releaseClaim(name, id, owner)
+        order.push("released")
+      },
+    }, recorder().handler, { segments: 2 })
+    await processor.start()
+    await expect(processor.stop()).rejects.toThrow("release failed")
+    expect(order).toEqual(["released", "left"])
+  })
+
   it("hands a released segment to another node, which takes only that segment's sequences", async () => {
     const log = growingLog()
     const tokens = inMemoryTokenStore()

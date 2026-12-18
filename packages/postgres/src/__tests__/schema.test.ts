@@ -274,7 +274,7 @@ describe("bootstrapSchema", () => {
     const mock = makeMockAdapter()
     await bootstrapSchema(mock.adapter)
     // events table + indexes, snapshots, scheduled table + index, tokens, dead letters table + index
-    expect(mock.transactions).toHaveLength(8)
+    expect(mock.transactions).toHaveLength(9)
     for (const transaction of mock.transactions) {
       expect(transaction.statements).toHaveLength(2)
       expect(transaction.statements[0]).toBe("SELECT pg_advisory_xact_lock($1)")
@@ -346,7 +346,7 @@ describe("bootstrapSchema", () => {
     // CREATE TABLE IF NOT EXISTS is idempotent at the SQL layer; this asserts
     // no client-side guard prevents re-execution.
     const tableCreates = mock.calls.filter((c) => c.includes("CREATE TABLE IF NOT EXISTS")).length
-    // 5 tables (events / snapshots / scheduled / tokens / dead letters) × 2 runs
-    expect(tableCreates).toBe(10)
+    // 6 tables (events / snapshots / scheduled / tokens / members / dead letters) × 2 runs
+    expect(tableCreates).toBe(12)
   })
 })

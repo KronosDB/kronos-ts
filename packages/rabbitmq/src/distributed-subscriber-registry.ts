@@ -1,4 +1,4 @@
-import type { Channel, ConsumeMessage } from "amqplib"
+import type { Channel, ConfirmChannel, ConsumeMessage } from "amqplib"
 import { UnavailableError, type SerializedError } from "@kronos-ts/core"
 import type { AmqpChannelSource } from "./connection.js"
 import type { RabbitMqResolvedConfig } from "./rabbitmq.js"
@@ -63,6 +63,8 @@ export type GossipEnvelope =
       readonly payload: unknown
     }
   | { readonly kind: "release"; readonly ownerInstanceId: string; readonly subId: string }
+  | { readonly kind: "barrier"; readonly id: string }
+  | { readonly kind: "heartbeat"; readonly ownerInstanceId: string; readonly ids: string[] }
   | { readonly kind: "syncRequest"; readonly requesterId: string }
 
 /**
@@ -77,6 +79,9 @@ export type GossipEnvelope =
 export type DistributedSubscriberRegistry = {
   /** Stable identifier for this process. */
   readonly instanceId: string
+
+  /** Consume earlier announcements before matching updates. */
+  synchronize?(): Promise<void>
 
   /** Register a locally-owned subscriber and announce it to the cluster. */
   claim(record: ClusterSubscriberRecord): Promise<void>
@@ -139,8 +144,45 @@ export function amqpDistributedSubscriberRegistry(
   const mirror = new Map<string, SubscriberRecord>()
   const locallyOwnedSubIds = new Set<string>()
   let failure: Error | undefined
+  let heartbeat: ReturnType<typeof setInterval> | undefined
+  const lastSeen = new Map<string, number>()
+  const gossipQueue = config.topology.subscribersGossipQueue()
+  const deliveries = new Map<string, (error?: Error) => void>()
+  const barriers = new Map<string, (error?: Error) => void>()
+  let sequence = 0
+
+  // A subscriber waits for its claim to traverse the exchange before
+  // starting the snapshot. An emitter waits for earlier gossip on its own
+  // queue before matching. Neither step relies on a propagation delay.
+  async function synchronize() {
+    await connect()
+    if (failure) throw failure
+    const id = `${instanceId}:${++sequence}`
+    await new Promise<void>((resolve, reject) => {
+      const finish = (error?: Error) => {
+        clearTimeout(timer)
+        barriers.delete(id)
+        if (error) reject(error)
+        else resolve()
+      }
+      const timer = setTimeout(() => finish(new UnavailableError("Subscription synchronization timed out")), 10000)
+      barriers.set(id, finish)
+      try {
+        // The default exchange targets only our own queue, avoiding a
+        // cluster-wide broadcast for every update.
+        requireChannel().sendToQueue(gossipQueue, Buffer.from(JSON.stringify({ kind: "barrier", id })))
+      } catch (error) {
+        finish(error instanceof Error ? error : new Error(String(error)))
+      }
+    })
+  }
+
   function terminate(error: Error) {
     failure ??= error
+    clearInterval(heartbeat)
+    for (const finish of barriers.values()) finish(error)
+    for (const finish of deliveries.values()) finish(error)
+    lastSeen.clear()
     for (const subId of [...locallyOwnedSubIds]) {
       deliverHandler?.({ kind: "completeExceptionally", subId, error: { name: error.name, message: error.message } })
     }
@@ -167,7 +209,8 @@ export function amqpDistributedSubscriberRegistry(
   }
 
   const handleGossip = (msg: ConsumeMessage | null): void => {
-    if (!msg || closed || failure) return
+    if (closed || failure) return
+    if (!msg) return terminate(new UnavailableError("Subscription consumer cancelled"))
     let envelope: GossipEnvelope
     try {
       envelope = JSON.parse(msg.content.toString("utf8")) as GossipEnvelope
@@ -175,9 +218,24 @@ export function amqpDistributedSubscriberRegistry(
       return
     }
 
-    if (envelope.kind === "claim") {
+    if (!envelope || typeof envelope !== "object") return
+    if (envelope.kind === "barrier") {
+      barriers.get(envelope.id)?.()
+    } else if (envelope.kind === "heartbeat") {
+      const owner = envelope.ownerInstanceId
+      if (owner === instanceId || typeof owner !== "string" || !Array.isArray(envelope.ids)) return
+      lastSeen.set(owner, Date.now())
+      const ids = new Set(envelope.ids)
+      for (const record of mirror.values()) {
+        if (record.ownerInstanceId === owner && !ids.has(record.subId)) mirror.delete(record.subId)
+      }
+      if (envelope.ids.some(id => !mirror.has(id))) {
+        publishGossip({ kind: "syncRequest", requesterId: instanceId })
+      }
+    } else if (envelope.kind === "claim") {
       // Loopback — local mirror already updated synchronously by claim().
       if (envelope.ownerInstanceId === instanceId) return
+      lastSeen.set(envelope.ownerInstanceId, Date.now())
       if (mirror.size >= 16384 && !mirror.has(envelope.subId)) {
         terminate(new Error("Subscription registry capacity exhausted"))
         return
@@ -190,7 +248,7 @@ export function amqpDistributedSubscriberRegistry(
       })
     } else if (envelope.kind === "release") {
       if (envelope.ownerInstanceId === instanceId) return
-      mirror.delete(envelope.subId)
+      if (mirror.get(envelope.subId)?.ownerInstanceId === envelope.ownerInstanceId) mirror.delete(envelope.subId)
     } else if (envelope.kind === "syncRequest") {
       // Skip our own announcement; respond to every other instance by
       // re-broadcasting our owned claims over the same fanout exchange.
@@ -210,7 +268,8 @@ export function amqpDistributedSubscriberRegistry(
   }
 
   const handleDirect = (msg: ConsumeMessage | null): void => {
-    if (!msg || closed || failure) return
+    if (closed || failure) return
+    if (!msg) return terminate(new UnavailableError("Subscription consumer cancelled"))
     if (!deliverHandler) return
     let envelope: DeliverEnvelope
     try {
@@ -222,8 +281,16 @@ export function amqpDistributedSubscriberRegistry(
   }
 
   const doConnect = async (): Promise<void> => {
-    channel = await connection.channel()
+    channel = await connection.channel(true)
     const ch = channel
+    ch.on?.("return", (message: ConsumeMessage) => {
+      const id = message.properties.messageId
+      if (!id) return
+      for (const record of mirror.values()) {
+        if (record.ownerInstanceId === message.fields.routingKey) mirror.delete(record.subId)
+      }
+      deliveries.get(id)?.(new UnavailableError("Subscription owner is no longer reachable"))
+    })
     ch.on?.("error", (error: Error) => terminate(error))
     ch.on?.("close", () => terminate(new Error("Subscription transport disconnected; resubscribe on a new connection")))
 
@@ -234,7 +301,6 @@ export function amqpDistributedSubscriberRegistry(
       durable: true,
     })
 
-    const gossipQueue = config.topology.subscribersGossipQueue()
     const directQueue = config.topology.subscribersDirectQueue()
 
     await ch.assertQueue(gossipQueue, { durable: false, exclusive: true, autoDelete: true })
@@ -246,6 +312,19 @@ export function amqpDistributedSubscriberRegistry(
     await ch.consume(gossipQueue, (msg) => handleGossip(msg), { noAck: true })
     await ch.consume(directQueue, (msg) => handleDirect(msg), { noAck: true })
 
+    heartbeat = setInterval(() => {
+      for (const [owner, last] of lastSeen) {
+        if (Date.now() - last < 30000) continue
+        lastSeen.delete(owner)
+        for (const record of mirror.values()) if (record.ownerInstanceId === owner) mirror.delete(record.subId)
+      }
+      try {
+        publishGossip({ kind: "heartbeat", ownerInstanceId: instanceId, ids: [...locallyOwnedSubIds] })
+      } catch (error) {
+        terminate(error instanceof Error ? error : new Error(String(error)))
+      }
+    }, 10000)
+    heartbeat.unref?.()
     // Announce ourselves so existing peers re-broadcast their owned claims.
     publishGossip({ kind: "syncRequest", requesterId: instanceId })
   }
@@ -262,6 +341,7 @@ export function amqpDistributedSubscriberRegistry(
     instanceId,
 
     connect,
+    synchronize,
 
     async close() {
       if (closed) return
@@ -278,7 +358,8 @@ export function amqpDistributedSubscriberRegistry(
       mirror.set(full.subId, full)
       locallyOwnedSubIds.add(full.subId)
       await connect()
-      if (closed) return
+      if (failure) throw failure
+      if (!locallyOwnedSubIds.has(full.subId)) return
       publishGossip({
         kind: "claim",
         ownerInstanceId: instanceId,
@@ -286,6 +367,7 @@ export function amqpDistributedSubscriberRegistry(
         queryName: full.queryName,
         payload: full.payload,
       })
+      await synchronize()
     },
 
     async release(subId: string): Promise<void> {
@@ -310,14 +392,33 @@ export function amqpDistributedSubscriberRegistry(
       }
 
       await connect()
-      if (closed) return
+      if (failure) throw failure
       const ch = requireChannel()
-      ch.publish(
-        config.topology.subscribersDirectExchange,
-        record.ownerInstanceId,
-        Buffer.from(JSON.stringify(envelope)),
-        { contentType: "application/json", persistent: false },
-      )
+      const payload = Buffer.from(JSON.stringify(envelope))
+      const exchange = config.topology.subscribersDirectExchange
+      if (!("waitForConfirms" in ch)) {
+        // A custom channel source can supply a plain AMQP channel.
+        ch.publish(exchange, record.ownerInstanceId, payload, { contentType: "application/json" })
+        return
+      }
+      const messageId = `${instanceId}:${++sequence}`
+      await new Promise<void>((resolve, reject) => {
+        const finish = (error?: Error) => {
+          deliveries.delete(messageId)
+          clearTimeout(timer)
+          if (error) reject(error)
+          else resolve()
+        }
+        const timer = setTimeout(() => finish(new UnavailableError("Subscription delivery timed out")), 10000)
+        deliveries.set(messageId, finish)
+        try {
+          const confirmed = ch as ConfirmChannel
+          confirmed.publish(exchange, record.ownerInstanceId, payload,
+            { messageId, mandatory: true, contentType: "application/json" }, finish)
+        } catch (error) {
+          finish(error instanceof Error ? error : new Error(String(error)))
+        }
+      })
     },
 
     setDeliverHandler(handler: (envelope: DeliverEnvelope) => void): void {

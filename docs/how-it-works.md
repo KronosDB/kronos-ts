@@ -179,6 +179,26 @@ where `local` is the bus the transport subscribes handlers on. Work handed to
 `local` is local work: the transport's shutdown, request limits and timeouts do
 not cover it.
 
+With RabbitMQ, local-first also routes a subscription's initial query to a
+co-located handler. The connection still owns cross-node updates. Registration
+goes through the broker before the initial query starts. Emitters consume
+earlier announcements before evaluating structured or function filters.
+The initial result and stream can overlap, so use idempotent updates.
+
+The subscription registry reconciles active IDs every 10 seconds and expires
+peers on the first sweep after 30 seconds without a heartbeat (up to 40 seconds
+after the last heartbeat). Upgrade RabbitMQ participants together. Older nodes
+do not announce heartbeats, so upgraded peers can expire their subscriptions.
+A newly joined emitter can miss updates while it learns existing subscriptions.
+Live updates use mandatory routing
+and publisher confirms on the standard connection. A broker confirmation does
+not guarantee the client read the update. A disconnect ends the stream with
+an error. Open a replacement connection and resubscribe for a fresh snapshot.
+There is no replay of missed updates. Direct sends reject on transport errors.
+After commit, a failed delivery logs a warning and subsequent updates still run.
+Retrying the committed transaction could duplicate its effects. Without a distributed bus, only local
+subscribers receive updates, even when replicas share PostgreSQL.
+
 Core never learns the word "remote". Routing lives with the wire format that
 determines it.
 
@@ -1202,12 +1222,27 @@ pipe(
 
 Unwrapped, a processor is one segment. Either way:
 
-- **A node claims every free segment** when it starts and again every half claim
-  timeout, renews the claims it holds on the same beat, and releases them on
-  stop. The first node to start holds everything; another waits, and takes over
-  a segment when it is released or its claim lapses. The timeout is the token
-  store's `claimTimeoutMs` (10 seconds by default, so a 5-second beat); it is
-  the one setting, so the renewal pace can never fall behind the expiry.
+- **PostgreSQL balances segmented processors automatically.** Each node
+  registers under the processor name, renews membership and claims every half
+  timeout (5 seconds by default), and drains surplus segments before releasing
+  them. Eight segments on three healthy nodes converge to 3, 3 and 2. A single
+  segment stays with its owner until release or expiry. Long batches renew
+  while in flight, including during shutdown. PostgreSQL supplies the lease clock.
+- **Give unequal replicas relative weights** with
+  `postgresTokenStore(pg, { capacity: 2 })`. Capacity defaults to 1 and must be
+  a positive integer. With 16 segments, weights 1, 2 and 5 receive 2, 4 and 10
+  segments. Whole segments go to each replica first. The largest fractional
+  remainders get the extras, with current holders preferred on ties. A replica
+  can receive zero segments. A single segment remains sequential.
+  Capacity applies to every processor using that store. It expresses a share,
+  not a concurrency limit. Choose weights from sustainable handler throughput.
+  The processor does not infer CPU limits or move individual hot sequences.
+- **Upgrade the schema before rolling out balancing.** Bootstrap creates
+  `<tokens table>_members`. For managed migrations use `buildProcessorMembersDDL`.
+  Use the same timeout and balancing policy across replicas. For a mixed-version
+  rollout, set `postgresTokenStore(pg, { balancing: false })` until every node
+  supports coordination. This also keeps manual placement available. Stores
+  without coordination claim every available segment as before.
 - **Every token write is fenced on the claim.** A node that paused long enough to
   lose a claim fails its next batch — its handlers' writes roll back with it —
   rather than writing over the node that took over.
@@ -1215,9 +1250,8 @@ Unwrapped, a processor is one segment. Either way:
   segment sets where it reads from, and the slowest sets the pace.
 
 `segmented(p, count, sequenceOf)` says what the processor *starts* with; from
-then on the token rows are the truth. Balancing and scaling are not in the
-framework. The running processor has the controls, and whoever operates the
-system decides when to use them:
+then on the token rows are the truth. Balancing moves existing segments. Operators still choose
+when to split or merge them. For explicit placement use manual mode:
 
 ```ts
 const balances = app.processors.get("balances")!

@@ -25,7 +25,7 @@ export type AmqpChannelSource = {
    * Open a fresh channel on the (lazily established) connection. Each transport
    * takes its own channel so prefetch and consumer state stay isolated.
    */
-  channel(): Promise<Channel>
+  channel(confirm?: boolean): Promise<Channel>
   /** Close the underlying connection. Idempotent — safe to call more than once. */
   close(): Promise<void>
 }
@@ -52,13 +52,14 @@ export function amqpChannelSource(
   let closed = false
 
   return {
-    async channel() {
+    async channel(confirm = false) {
       if (closed) throw new UnavailableError("RabbitMQ connection is closed")
       connection ??= connect(url).then((socket) => {
         socket.on?.("error", () => { /* Transports observe channel closure and reject their work. */ })
         return socket
       })
-      return (await connection).createChannel()
+      const socket = await connection
+      return confirm && socket.createConfirmChannel ? socket.createConfirmChannel() : socket.createChannel()
     },
     async close() {
       closed = true

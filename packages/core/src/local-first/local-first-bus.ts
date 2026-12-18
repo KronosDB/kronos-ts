@@ -1,5 +1,5 @@
 import type { CommandBus } from "../command-handling/bus.js"
-import type { QueryBus } from "../query-handling/bus.js"
+import type { QueryBus, SubscriptionBusCapability } from "../query-handling/bus.js"
 import { qualifiedNameToString, type CommandMessage, type QueryMessage } from "../messaging/messages.js"
 
 /**
@@ -42,8 +42,7 @@ export function localFirstCommandBus<B extends CommandBus<any>>(next: B, local: 
 
 /**
  * Query-side counterpart of {@link localFirstCommandBus}: a query whose handler
- * was subscribed through this bus is asked of `local`. Subscription queries go
- * to `next` as before, because their updates are emitted through it.
+ * was subscribed through this bus is asked of `local`. The transport owns updates and can use the same routing for the initial query.
  *
  * ```ts
  * const local = localQueryBus(unitOfWork)
@@ -52,12 +51,17 @@ export function localFirstCommandBus<B extends CommandBus<any>>(next: B, local: 
  */
 export function localFirstQueryBus<B extends QueryBus<any>>(next: B, local: QueryBus<any>): B {
   const subscribed = new Set<string>()
+  const query = async (message: QueryMessage) =>
+    subscribed.has(qualifiedNameToString(message.name)) ? local.query(message) : next.query(message)
+  const subscriptions = next as QueryBus<any> & Partial<SubscriptionBusCapability>
   return {
     ...next,
-
-    async query(message: QueryMessage): Promise<unknown> {
-      return subscribed.has(qualifiedNameToString(message.name)) ? local.query(message) : next.query(message)
-    },
+    query,
+    ...(subscriptions.subscriptionQuery ? {
+      subscriptionQuery(message: QueryMessage, bufferSize?: number) {
+        return subscriptions.subscriptionQuery!(message, bufferSize, subscribed.has(qualifiedNameToString(message.name)) ? query : undefined)
+      },
+    } : {}),
     subscribe(queryName: string, handler: unknown) {
       subscribed.add(queryName)
       next.subscribe(queryName, handler as never)
