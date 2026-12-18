@@ -1,5 +1,12 @@
 # @kronos-ts/kronosdb
 
+## 0.14.3
+
+### Patch Changes
+
+- Updated dependencies [c9a20a5]
+  - @kronos-ts/core@0.16.0
+
 ## 0.14.2
 
 ### Patch Changes
