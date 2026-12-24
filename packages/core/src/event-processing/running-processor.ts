@@ -12,6 +12,7 @@ import type { DeadLetter } from "./dead-letter-queue.js"
 import { laneWithin, type Sequence } from "./sequence.js"
 import { deadLetteringDelivery } from "./dead-lettering.js"
 import { type DeadLetterReprocessor, deadLetterReprocessor } from "./dead-letter-reprocessor.js"
+import { dueAt, pacedDeadLetterQueue } from "./dead-letter-retry.js"
 import {
   type TrackingToken,
   globalSequenceToken,
@@ -37,6 +38,17 @@ import { eventHandlerContext, type EventHandlerContext } from "./context.js"
 
 /** The longest wait between retries of a failed batch (ms). */
 const MAX_RETRY_DELAY_MS = 60_000
+
+/**
+ * How long a retried processor goes without looking at its parked lanes (ms).
+ * It wakes for the earliest letter it knows to be due; this is for what it
+ * cannot know: a lane another replayer held when it last looked, and a letter
+ * something else parked or released.
+ */
+const RETRY_LOOK_MS = 60_000
+
+/** Thrown into a lane's replay to end it when the processor has stopped. Never reaches a caller. */
+const RETRY_STOPPED = new Error("the processor stopped")
 
 /** Events per batch while the processor is behind, unless `batched` says otherwise. */
 const DEFAULT_REPLAY_BATCH_SIZE = 1000
@@ -112,7 +124,7 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
   options: RunEventProcessorOptions<U, E>,
 ): RunningProcessor {
   const { processor, handlers } = options
-  const { name, eventStore, tokenStore, unitOfWork: newUoW, deadLetterQueue, sequence, lane, concurrent: sideBySide } = processor
+  const { name, eventStore, tokenStore, unitOfWork: newUoW, sequence, lane, concurrent: sideBySide, retryDelay } = processor
   // `batched(p, n)` is n at the head and behind it; unwrapped, one at the head
   // and the larger batch only while behind. A retry is one either way.
   const batchSize = processor.batchSize ?? 1
@@ -130,6 +142,17 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
   // process are two claimants, exactly as two processes would be.
   let owner = generateIdentifier()
   let participating = false
+
+  // A retried processor parks into, and replays from, a queue that records on
+  // each failing letter when it is due again, and is told when a letter parks:
+  // the retry looks once the batch that parked it has committed.
+  const deadLetterQueue =
+    processor.deadLetterQueue !== undefined && retryDelay !== undefined
+      ? pacedDeadLetterQueue(processor.deadLetterQueue, retryDelay, (due, uow) => {
+          if (uow === undefined) wakeRetry(due)
+          else uow.onAfterCommit(() => wakeRetry(due))
+        })
+      : processor.deadLetterQueue
 
   // With a queue configured, handler failures are caught and parked (not
   // propagated), so the batch commits and the token advances past the poison
@@ -151,6 +174,9 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
         replay: replayDeadLetter,
       })
     : undefined
+
+  // The queue the processor's own retries replay from, when it is retried.
+  const retryQueue = retryDelay !== undefined ? deadLetterQueue : undefined
 
   // The handlers by event name, then version. A handler takes the events its
   // descriptor names, by name AND version, the rule `is()` applies: a handler
@@ -210,6 +236,144 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
   // is BEHIND, which is when the larger batch pays. Unknown is not an error —
   // a segment then goes by whether its last batch drained the stream.
   let backlogEnd: bigint | undefined
+
+  // ── Retrying parked lanes ────────────────────────────────────────────────
+  // One timer, set for the earliest parked letter this node knows to be due. A
+  // pass replays every lane that is due, once each, and what it saw on the way
+  // says when to look next. Nothing runs on a fixed interval.
+  let retryTimer: ReturnType<typeof setTimeout> | null = null
+  let retryTimerAt = Infinity
+  let retryPass: Promise<void> | null = null
+  // The earliest look asked for while a pass was running.
+  let retryWanted = Infinity
+  let lastRetryPass = 0
+  // Lanes whose retry THREW rather than failed, and until when they are left
+  // alone. Such a lane is as it was, so it is still due; without this every
+  // pass would replay it, as often as the other lanes come due.
+  const brokenUntil = new Map<string, number>()
+
+  /**
+   * Whether this node holds the segment a lane is in. A lane is named by its
+   * sequence, or by its sequence and its own key (`laneWithin`), and the
+   * sequence decides the segment. Read off the lane's NAME, not the parked
+   * event: a queue may store the event in another form than the one the
+   * sequence function was written for.
+   */
+  function holdsLane(laneId: string): boolean {
+    let hash = 0
+    if (sequenceOf !== undefined) {
+      let sequenceId = laneId
+      if (lane !== undefined) {
+        try {
+          const named: unknown = JSON.parse(laneId)
+          if (Array.isArray(named) && typeof named[0] === "string") sequenceId = named[0]
+        } catch {
+          // Parked before the processor had lanes: the name is the sequence.
+        }
+      }
+      hash = sequenceHash(sequenceId)
+    }
+    for (const worker of workers.values()) if (inSegment(worker.segment, hash)) return true
+    return false
+  }
+
+  /** Look at the parked lanes at `at`, unless a look is already set for sooner. */
+  function wakeRetry(at: number = Date.now()) {
+    if (retryQueue === undefined || !isRunning) return
+    if (retryPass !== null) {
+      retryWanted = Math.min(retryWanted, at)
+      return
+    }
+    // Never sooner than a polling interval after the last pass: a delay of
+    // zero is a retry every interval, not a loop.
+    const when = Math.max(at, lastRetryPass + pollingIntervalMs)
+    if (retryTimer !== null) {
+      if (retryTimerAt <= when) return
+      clearTimeout(retryTimer)
+    }
+    retryTimerAt = when
+    retryTimer = setTimeout(startRetryPass, Math.max(0, when - Date.now()))
+    retryTimer.unref?.()
+  }
+
+  function startRetryPass() {
+    retryTimer = null
+    retryTimerAt = Infinity
+    if (!isRunning || retryPass !== null) return
+    const r = run
+    retryWanted = Infinity
+    const pass: Promise<void> = retryDueLanes(r)
+      .catch((error) => {
+        console.error(`Event processor "${name}": looking for parked lanes to retry failed, looking again in ${RETRY_LOOK_MS}ms:`, error)
+        return Date.now() + RETRY_LOOK_MS
+      })
+      .then((next) => {
+        if (retryPass === pass) retryPass = null
+        lastRetryPass = Date.now()
+        if (current(r)) wakeRetry(Math.min(next, retryWanted))
+      })
+    retryPass = pass
+  }
+
+  /**
+   * Replay every lane of this node's segments whose head is due, each once.
+   * Returns when to look again: when the earliest head that was not replayed
+   * is due, and no later than {@link RETRY_LOOK_MS} from now.
+   */
+  async function retryDueLanes(r: number): Promise<number> {
+    const attempted = new Set<string>()
+    for (;;) {
+      // Reset for each call: the last one, which finds nothing to replay, has
+      // seen every lane as this pass left it.
+      let next = Date.now() + RETRY_LOOK_MS
+      if (!current(r) || workers.size === 0) return next
+      // The lane this call is replaying. A pass tries each lane once, and the
+      // queue does not say which one it took.
+      let retried: string | undefined
+      try {
+        const replayed = await retryQueue!.process(
+          name,
+          (id, head) => {
+            if (!holdsLane(id)) return false
+            const due = Math.max(dueAt(head), brokenUntil.get(id) ?? 0)
+            if (attempted.has(id) || due > Date.now()) {
+              next = Math.min(next, due)
+              return false
+            }
+            return true
+          },
+          async (letter, uow) => {
+            // A stop does not wait for the rest of a long lane. Thrown rather
+            // than decided, so the queue hands the lane back as it is.
+            if (!current(r)) throw RETRY_STOPPED
+            retried = letter.sequenceIdentifier
+            try {
+              await replayDeadLetter(letter, uow)
+              return { shouldEnqueue: false }
+            } catch (err) {
+              return { shouldEnqueue: true, cause: err instanceof Error ? err : new Error(String(err)) }
+            }
+          },
+          newUoW,
+        )
+        // A queue that says it replayed a lane and replayed no letter gives
+        // nothing to tell the lanes apart by; look again later.
+        if (!replayed || retried === undefined) return next
+        attempted.add(retried)
+        brokenUntil.delete(retried)
+      } catch (error) {
+        if (error === RETRY_STOPPED) return next
+        // Before any letter was replayed, it is the queue that failed.
+        if (retried === undefined) throw error
+        console.error(
+          `Event processor "${name}": retrying parked lane ${JSON.stringify(retried)} threw, trying it again in ${RETRY_LOOK_MS}ms:`,
+          error,
+        )
+        attempted.add(retried)
+        brokenUntil.set(retried, Date.now() + RETRY_LOOK_MS)
+      }
+    }
+  }
 
   async function segmentsNow(): Promise<Segment[]> {
     let ids = await tokenStore.fetchSegments(name)
@@ -674,6 +838,8 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
     }
 
     poll()
+    // This node now answers for the segment's parked lanes.
+    wakeRetry()
     return worker
   }
 
@@ -766,6 +932,7 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
           context: contextFor(uow, entry, replaying),
         })),
         uow,
+        replaying,
       )
     }
 
@@ -804,10 +971,17 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
   // or with one past the end of the handlers, is replayed through all of them.
   // Throws on the first handler failure so the reprocessor can requeue the
   // letter (delivery is at-least-once → handlers must be idempotent).
+  //
+  // `ctx.isReplay()` answers what it did when the event was delivered: a letter
+  // parked while the processor was replaying its log says so
+  // (`diagnostics.replay`), and a handler that skips its side effects for
+  // history skips them for this event whenever it is replayed.
   async function replayDeadLetter(letter: DeadLetter, uow: U): Promise<void> {
     const event = letter.message
     const entries = handlersOf(event)
     if (!entries || entries.length === 0) return
+    const replaying = letter.diagnostics.replay === true
+    uow.replaying = replaying
 
     const position =
       typeof letter.diagnostics.position === "number" ? BigInt(letter.diagnostics.position) : 0n
@@ -816,7 +990,7 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
       typeof failed === "number" && Number.isInteger(failed) && failed >= 0 && failed < entries.length ? failed : 0
     for (let i = from; i < entries.length; i++) {
       const entry = entries[i]!
-      await entry.definition.handler({ ...event, sequence: position }, contextFor(uow, entry, uow.replaying))
+      await entry.definition.handler({ ...event, sequence: position }, contextFor(uow, entry, replaying))
     }
   }
 
@@ -884,13 +1058,20 @@ export function runEventProcessor<U extends UnitOfWork, E extends EventStore = E
         clearInterval(claimTimer)
         claimTimer = null
       }
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer)
+        retryTimer = null
+        retryTimerAt = Infinity
+      }
+      brokenUntil.clear()
       const held = [...workers.values()]
       parked = held.map((w) => w.status())
       workers.clear()
       // A failed release must not let shutdown race another worker's
       // transaction, or prevent removal of this member from the fleet.
       const previous = stopping.catch(() => undefined)
-      const releases = [previous, claiming, ...draining.values(), ...held.map(w => w.stop(true))]
+      // A retry pass ends with the letter it is replaying, and the stop waits for that.
+      const releases = [previous, claiming, retryPass, ...draining.values(), ...held.map(w => w.stop(true))]
       stopping = Promise.allSettled(releases).then(async results => {
         const errors = results.flatMap(result => result.status === "rejected" ? [result.reason] : [])
         if (participating) {

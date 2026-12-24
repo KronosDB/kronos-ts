@@ -9,7 +9,6 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach } from "bun:test"
 import {
   DeadLetterQueueOverflowError,
   deadLetter,
-  deadLetterBackoff,
   emptyMetadata,
   generateIdentifier,
   qn,
@@ -699,28 +698,6 @@ describe("postgresDeadLetterQueue.process() per-letter unit of work", () => {
     expect(await leaseOf("s1")).toBeNull()
   })
 
-  it("keeps what deadLetterBackoff adds to a failing decision, and discards the handler's write", async () => {
-    const backoff = deadLetterBackoff(queue, () => 60_000)
-    await backoff.enqueue(GROUP, makeLetter("s1", "a"))
-    await backoff.retryNow(GROUP, "s1")
-
-    await backoff.process(
-      GROUP,
-      () => true,
-      async (letter, uow) => {
-        await write(uow, valueOf(letter))
-        return { shouldEnqueue: true, cause: new Error("again") }
-      },
-      makeUow,
-    )
-
-    expect(await handlerWrites()).toEqual([])
-    const [parked] = await backoff.deadLetterSequence(GROUP, "s1")
-    const stamped = parked!.diagnostics["backoff"] as { attempts: number; retryAt: number }
-    expect(stamped.attempts).toBe(2)
-    expect(stamped.retryAt).toBeGreaterThan(Date.now())
-  })
-
   it("commits the letters before the one that fails, and not the failing letter's write", async () => {
     await queue.enqueue(GROUP, makeLetter("s1", "a"))
     await queue.enqueue(GROUP, makeLetter("s1", "b"))
@@ -1030,75 +1007,5 @@ describe("postgresDeadLetterQueue.process() filter", () => {
     )
 
     expect(await leaseOf("s1")).toBeNull()
-  })
-
-  describe("under deadLetterBackoff", () => {
-    it("round-trips backoff through a failing process, then skips the lane until retryNow", async () => {
-      const backoff = deadLetterBackoff(queue, () => 60_000)
-      const before = Date.now()
-      await backoff.enqueue(GROUP, makeLetter("s1", "a"))
-
-      const parked = (await backoff.deadLetterSequence(GROUP, "s1"))[0]!
-      const stamped = parked.diagnostics["backoff"] as { attempts: number; retryAt: number }
-      expect(stamped.attempts).toBe(1)
-      expect(stamped.retryAt).toBeGreaterThanOrEqual(before + 60_000)
-      // The letter's own diagnostics survive the stamp.
-      expect(parked.diagnostics["position"]).toBe(0)
-
-      // Not due: skipped without a lease or a handler call.
-      let calls = 0
-      const task = async (): Promise<EnqueueDecision> => {
-        calls++
-        return { shouldEnqueue: true, cause: new TypeError("still failing") }
-      }
-      expect(await backoff.process(GROUP, () => true, task, makeUow)).toBe(false)
-      expect(calls).toBe(0)
-      expect(await leaseOf("s1")).toBeNull()
-
-      // retryNow makes it due and keeps the count; a failing replay in the
-      // replay's unit of work then stamps attempt 2 and pushes it out again.
-      expect(await backoff.retryNow(GROUP, "s1")).toBe(true)
-      expect((await backoff.deadLetterSequence(GROUP, "s1"))[0]!.diagnostics["backoff"]).toEqual({
-        attempts: 1,
-        retryAt: null,
-      })
-      expect(await backoff.process(GROUP, () => true, task, makeUow)).toBe(true)
-      expect(calls).toBe(1)
-
-      const failed = (await backoff.deadLetterSequence(GROUP, "s1"))[0]!
-      const next = failed.diagnostics["backoff"] as { attempts: number; retryAt: number }
-      expect(next.attempts).toBe(2)
-      expect(next.retryAt).toBeGreaterThanOrEqual(before + 60_000)
-      expect(failed.cause.name).toBe("TypeError")
-      expect(await leaseOf("s1")).toBeNull()
-
-      // And the lane is skipped again.
-      expect(await backoff.process(GROUP, () => true, task, makeUow)).toBe(false)
-      expect(calls).toBe(1)
-    })
-
-    it('round-trips "hold" and lets a due lane be replayed ahead of a held one', async () => {
-      const policy = (failure: { letter: DeadLetter }) =>
-        failure.letter.sequenceIdentifier === "held" ? ("hold" as const) : 0
-      const backoff = deadLetterBackoff(queue, policy)
-      await backoff.enqueue(GROUP, makeLetter("held", "a"))
-      await new Promise((resolve) => setTimeout(resolve, 5))
-      await backoff.enqueue(GROUP, makeLetter("due", "b"))
-
-      expect((await backoff.deadLetterSequence(GROUP, "held"))[0]!.diagnostics["backoff"]).toEqual({
-        attempts: 1,
-        retryAt: "hold",
-      })
-
-      const seen: string[] = []
-      expect(
-        await backoff.process(GROUP, () => true, async (letter) => {
-          seen.push(valueOf(letter))
-          return { shouldEnqueue: false }
-        }, makeUow),
-      ).toBe(true)
-      expect(seen).toEqual(["b"])
-      expect(await backoff.contains(GROUP, "held")).toBe(true)
-    })
   })
 })

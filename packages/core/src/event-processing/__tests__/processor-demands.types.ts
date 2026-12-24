@@ -14,12 +14,15 @@
  *   That used to be a demand on a config object; `deadLettering(p, queue,
  *   sequenceOf)` makes the sequence a required argument, so there is nothing left
  *   to demand.
+ * - Only a processor that parks can be retried: `retrying` takes what
+ *   `deadLettering` returns, wherever the other wrappers sit.
  */
 import type { EventMessage } from "../../messaging/messages.js"
 import { inMemoryEventStore } from "../../event-sourcing/in-memory.js"
 import { inMemoryTokenStore, type TokenStore } from "../token-store.js"
 import { inMemoryDeadLetterQueue, type SequencedDeadLetterQueue } from "../dead-letter-queue.js"
-import { batched, concurrent, deadLettering, eventProcessor, type EventProcessor } from "../processor.js"
+import { batched, concurrent, deadLettering, eventProcessor, polling, retrying, segmented, type EventProcessor } from "../processor.js"
+import { exponentialBackoff, type RetryDelay } from "../dead-letter-retry.js"
 import { unitOfWork, type UnitOfWork } from "../../unit-of-work/unit-of-work.js"
 
 const eventStore = inMemoryEventStore()
@@ -49,6 +52,36 @@ export const wrapped: EventProcessor = deadLettering(
 
 // @ts-expect-error — a queue without the sequences it parks under
 export const queueWithoutSequences = deadLettering(plainProjection, deadLetterQueue)
+
+// ---------------------------------------------------------------------------
+// Only a processor that parks can be retried.
+// ---------------------------------------------------------------------------
+
+/** ✓ Straight around `deadLettering`. */
+export const retried: EventProcessor = retrying(
+  deadLettering(plainProjection, deadLetterQueue, byCourse),
+  exponentialBackoff(30_000, 3_600_000),
+)
+
+/** ✓ With the other wrappers between the two, and around both. */
+export const retriedThroughWrappers: EventProcessor = segmented(
+  retrying(polling(batched(concurrent(deadLettering(plainProjection, deadLetterQueue, byCourse), byCourse), 100), 250), () => 1_000),
+  4,
+  byCourse,
+)
+
+/** ✓ The delay is a function of the attempt, the error and the event, all positional. */
+export const delay: RetryDelay = (attempts, cause, event) =>
+  cause.name === "TimeoutError" || event.version === "1.0" ? 1_000 : attempts * 30_000
+
+// @ts-expect-error — nothing parks on this processor, so there is nothing to retry
+export const retryWithoutQueue = retrying(plainProjection, exponentialBackoff(30_000, 3_600_000))
+
+// @ts-expect-error — wrapped, but still without a queue
+export const retryWithoutQueueWrapped = retrying(batched(concurrent(plainProjection, byCourse), 100), () => 1_000)
+
+// @ts-expect-error — a delay is a number of milliseconds, not a word for "stop"
+export const retryHeld = retrying(deadLettering(plainProjection, deadLetterQueue, byCourse), () => "hold")
 
 // ---------------------------------------------------------------------------
 // `U` comes from the factory; the stores are checked against it.

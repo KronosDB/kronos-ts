@@ -1127,6 +1127,7 @@ const balances = pipe(
   (p) => batched(p, 1000),
   (p) => concurrent(p, byAccount),
   (p) => deadLettering(p, postgresDeadLetterQueue(pg), byAccount),
+  (p) => retrying(p, exponentialBackoff(30_000, 3_600_000)),
 )
 ```
 
@@ -1202,6 +1203,64 @@ event is in; a failure parks only its lane, named by the sequence and the lane
 together (`["register-1","receipt-7"]`), and the rest of the sequence goes on in
 log order. One register's receipts then run one at a time while a receipt that
 fails parks only itself.
+
+### A parked lane is retried by its processor
+
+A lane stays parked until something replays it. `retrying(p, delay)` makes the
+processor do that itself:
+
+```ts
+type RetryDelay = (attempts: number, cause: Error, event: EventMessage) => number // ms
+
+retrying(
+  deadLettering(eventProcessor("verification-mailer", eventStore, tokenStore, unitOfWork), queue, byAccount),
+  exponentialBackoff(30_000, 3_600_000), // first delay, cap
+)
+```
+
+`delay` is asked each time an event fails: how many times it has failed now,
+the error the handler just threw, and the event, which it narrows with
+`is(event, Descriptor)` as a sequence function does. Its answer is how long the
+event waits before its next attempt. `exponentialBackoff(initialMs, maxMs)`
+doubles from the first delay up to the cap and spreads each delay by ±25%, so
+lanes that failed together do not come due together.
+
+- **There is no interval to set.** The running processor wakes when the
+  earliest parked event is due, replays the lanes that are due and sleeps
+  again. It starts and stops with the processor. Whatever the delays, it
+  retries no more often than the polling interval, and it looks at its lanes
+  at least once a minute, for a lane another replayer held and for a letter
+  something else parked.
+- **A retry is a replay of the lane**, as described below: head to tail, each
+  event in a unit of work of its own, stopping at the first that fails again.
+  That event waits for `delay`'s next answer. The events behind it were never
+  attempted, so they are due as soon as they are the head.
+- **Only a processor that parks can be retried.** `retrying` takes what
+  `deadLettering` returns, so `retrying(eventProcessor(…), delay)` does not
+  compile. The other wrappers go inside or outside either one.
+- **It delays, and nothing else.** No event is evicted or given up on, however
+  often it fails; that is an operator's decision. There is also no delay that
+  stops a lane, and one that is not a finite number of milliseconds, zero or
+  more, throws and fails the batch. A lane that cannot succeed is retried at
+  whatever `delay` caps at, and a fix that deploys clears it without an
+  operator. A failure that can never succeed is better decided by the handler
+  than thrown.
+- **A lane that never succeeds still fills.** The events that arrive for it
+  park behind its head, and at the queue's `maxSequenceSize` the next one
+  throws `DeadLetterQueueOverflowError` out of its batch, which retries
+  without advancing its token: the processor stalls, as it does without a
+  queue.
+- **With several nodes, the node holding a lane's segment retries it.** A node
+  that holds none of the processor's segments retries nothing. A lane whose
+  segment nobody holds waits, as its events do.
+- **Letters parked before the processor was retried are due at once**, so the
+  first start after adding `retrying` replays them.
+
+The state is one key on the letter's diagnostics, `backoff: { attempts,
+retryAt }`, so it is stored wherever the queue stores diagnostics and needs no
+schema. A cause read back from Postgres is a plain `Error` with the original
+name. `delay` is always given the error just thrown, so `instanceof` holds
+there; code that reads a parked letter's cause tests `cause.name`.
 
 ### Segments: several nodes, one processor
 
@@ -1281,32 +1340,28 @@ rather than a default.
 
 Absent a queue, a handler failure propagates and the batch retries.
 
-A parked lane is replayed whenever something calls `reprocessDeadLetters`. The
-lane is walked head to tail with a unit of work per letter: a letter that
-replays is evicted in the same transaction as its handlers' writes, and the
-first that fails has its unit of work rolled back, is requeued and stops the
-walk. A letter parked because a handler failed records that handler as
-`diagnostics.handlerIndex`, and its replay calls that handler and the ones
-after it, not the handlers that had already succeeded. A letter parked behind
-another was delivered to no handler, so its replay calls all of them.
-`deadLetterBackoff` wraps a queue so a lane that keeps failing is skipped until
-its delay has passed. It only delays: nothing is evicted however many times a
-letter fails, because giving up on a letter is an operator's decision.
+A parked lane is replayed when its processor retries it (`retrying`, above) or
+when something calls `reprocessDeadLetters`. The lane is walked head to tail
+with a unit of work per letter: a letter that replays is evicted in the same
+transaction as its handlers' writes, and the first that fails has its unit of
+work rolled back, is requeued and stops the walk. A letter parked because a
+handler failed records that handler as `diagnostics.handlerIndex`, and its
+replay calls that handler and the ones after it, not the handlers that had
+already succeeded. A letter parked behind another was delivered to no handler,
+so its replay calls all of them. A letter parked while the processor was
+replaying its log records `diagnostics.replay`, and `ctx.isReplay()` is true
+when it is replayed, so a handler that skips its side effects for history skips
+them then too.
 
 ```ts
-const exponential = exponentialBackoff({ initialDelayMs: 30_000 })
-const deadLetterQueue = deadLetterBackoff(postgresDeadLetterQueue(pg), (failure) =>
-  failure.letter.cause.name === "ValidationError" ? "hold" : exponential(failure),
-)
-
-await deadLetterQueue.retryNow("balances", "account-42") // make the lane due now
+const mailer = app.processors.get("verification-mailer")!
+await mailer.reprocessDeadLetters((lane) => lane === "account-42") // replay this lane now
 ```
 
-`"hold"` keeps a lane parked until `retryNow`. Events that arrive for a held
-lane keep parking behind it, and a lane that reaches `maxSequenceSize` throws
-`DeadLetterQueueOverflowError` out of the batch, which then retries without
-advancing its token. Test a cause by `cause.name`, not `instanceof`: a cause
-read back from Postgres is a plain `Error` with the original name.
+`reprocessDeadLetters` does not wait for a retried processor's delays: it
+replays the lane at once, and a letter that fails again counts as an attempt
+and waits for its next delay. Without `retrying` it is the only thing that
+replays a lane.
 
 ## Transactions: one owner, and your query builder rides it
 

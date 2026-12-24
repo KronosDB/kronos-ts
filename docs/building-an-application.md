@@ -534,6 +534,8 @@ How it holds together:
   by side; two sequences writing one row would race.
 - **Dead letters** park cleanly if the handler throws before `save`.
   `deadLettering(p, queue, byAccount)` takes the same function as `concurrent`.
+  Wrap that in `retrying(p, exponentialBackoff(30_000, 3_600_000))` and the
+  processor replays a parked account itself.
 
 Variations, all yours to choose:
 

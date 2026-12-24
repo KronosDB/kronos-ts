@@ -412,6 +412,7 @@ export {
   polling,
   concurrent,
   deadLettering,
+  retrying,
   segmented,
 } from "./event-processing/processor.js"
 
@@ -466,13 +467,8 @@ export {
   DeadLetterQueueOverflowError,
 } from "./event-processing/dead-letter-queue.js"
 
-// Dead-letter backoff — delays replay of a failing lane; never evicts
-export {
-  type DeadLetterBackoffFailure,
-  type DeadLetterBackoffPolicy,
-  deadLetterBackoff,
-  exponentialBackoff,
-} from "./event-processing/dead-letter-backoff.js"
+// Dead-letter retry — what `retrying` takes; delays a failing lane, never evicts
+export { type RetryDelay, exponentialBackoff } from "./event-processing/dead-letter-retry.js"
 
 // Dead-letter reprocessing
 export {
