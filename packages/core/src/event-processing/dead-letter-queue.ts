@@ -22,6 +22,12 @@ export type DeadLetter = {
    *   them. A replay calls that handler and the ones after it.
    * - `blocked: true`: the event was parked behind an earlier letter of its
    *   lane and delivered to no handler. A replay calls every handler.
+   *
+   * It also records `replay: true` when the event was delivered as part of a
+   * replay of the log, so `ctx.isReplay()` answers the same when the letter is
+   * replayed. A processor wrapped in `retrying` keeps `backoff` here: how often
+   * the letter has failed (`attempts`) and when it is due again (`retryAt`,
+   * epoch ms).
    */
   readonly diagnostics: Record<string, unknown>
   /** The sequence identifier — the lane — this letter belongs to. */

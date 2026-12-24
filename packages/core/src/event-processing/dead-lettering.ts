@@ -41,7 +41,9 @@ export function deadLetteringDelivery<U extends UnitOfWork = UnitOfWork>(options
      *
      * A letter parked for a failed handler records that handler's position in
      * `targets` as `diagnostics.handlerIndex`. A letter parked behind another
-     * was delivered to no handler and records none.
+     * was delivered to no handler and records none. Either records
+     * `replay: true` when the event was delivered as part of a replay of the
+     * log, so that replaying the letter tells its handlers the same.
      *
      * `uow` is the batch's unit of work, handed to every queue call so the
      * enqueue commits in the same transaction as the token update.
@@ -50,9 +52,11 @@ export function deadLetteringDelivery<U extends UnitOfWork = UnitOfWork>(options
       sequencedEvent: SequencedEvent,
       targets: ReadonlyArray<DeadLetteringTarget>,
       uow?: U,
+      replaying = false,
     ): Promise<void> {
       const event = sequencedEvent.event
       const lane = sequence(event)
+      const replay = replaying ? { replay: true } : {}
 
       // If this lane already has parked letters, park this event too rather
       // than delivering it out of order. A full-queue rejection propagates as
@@ -64,6 +68,7 @@ export function deadLetteringDelivery<U extends UnitOfWork = UnitOfWork>(options
           deadLetter(event, new Error("Blocked: previous event in sequence failed"), lane, {
             blocked: true,
             position: Number(sequencedEvent.sequence),
+            ...replay,
           }),
         uow,
       )
@@ -83,6 +88,7 @@ export function deadLetteringDelivery<U extends UnitOfWork = UnitOfWork>(options
             deadLetter(event, cause, lane, {
               position: Number(sequencedEvent.sequence),
               handlerIndex: i,
+              ...replay,
             }),
             uow,
           )

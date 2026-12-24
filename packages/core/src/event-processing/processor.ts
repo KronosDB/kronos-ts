@@ -3,6 +3,7 @@ import type { TokenStore } from "./token-store.js"
 import type { SequencedDeadLetterQueue } from "./dead-letter-queue.js"
 import type { UnitOfWork } from "../unit-of-work/unit-of-work.js"
 import type { Sequence } from "./sequence.js"
+import type { RetryDelay } from "./dead-letter-retry.js"
 
 /**
  * A point-in-time snapshot of a processor's progress — the kronos analog of
@@ -86,6 +87,11 @@ export type EventProcessor<U extends UnitOfWork = UnitOfWork, S extends EventSto
   /** Where a failing event parks. Absent: the batch fails and is retried. Keyed on `U`. */
   readonly deadLetterQueue?: SequencedDeadLetterQueue<U>
   /**
+   * How long a parked event waits before the processor tries it again. Set by
+   * {@link retrying}. Absent: a parked lane waits for `reprocessDeadLetters`.
+   */
+  readonly retryDelay?: RetryDelay
+  /**
    * Which sequence each event belongs to when the batch's sequences run SIDE
    * BY SIDE. Absent means one event at a time, in log order. Set by
    * {@link concurrent}; the same function as {@link sequence} when both are set.
@@ -124,7 +130,8 @@ export type EventProcessor<U extends UnitOfWork = UnitOfWork, S extends EventSto
  * with that.
  *
  * What the processor does with its batch is said by wrapping the value:
- * {@link batched}, {@link concurrent}, {@link deadLettering}, {@link segmented}.
+ * {@link batched}, {@link concurrent}, {@link deadLettering}, {@link retrying},
+ * {@link segmented}.
  */
 export function eventProcessor<U extends UnitOfWork = UnitOfWork, S extends EventStore = EventStore>(
   name: string,
@@ -223,9 +230,50 @@ export function deadLettering<P extends EventProcessor<any, any>>(
   queue: SequencedDeadLetterQueue<TaskOf<P>>,
   sequenceOf: Sequence,
   laneOf?: Sequence,
-): P {
+): P & Parking<TaskOf<P>> {
   sameSequence(processor, sequenceOf, "deadLettering")
   return { ...processor, deadLetterQueue: queue, sequence: sequenceOf, ...(laneOf ? { lane: laneOf } : {}) }
+}
+
+/**
+ * Try a parked lane again by itself: `delay` says how long an event that
+ * failed waits before its next attempt, and the running processor replays the
+ * lane when that time has come. It wakes for the earliest parked event that is
+ * due, so there is no interval to set, and it starts and stops with the
+ * processor.
+ *
+ * ```ts
+ * retrying(deadLettering(processor, queue, byAccount), exponentialBackoff(30_000, 3_600_000))
+ * ```
+ *
+ * ONLY A PROCESSOR THAT PARKS CAN BE RETRIED, so this takes what
+ * {@link deadLettering} returns and nothing else compiles. The other wrappers
+ * keep that, so they go inside or outside either one.
+ *
+ * A retry replays the lane as `reprocessDeadLetters` does: head to tail, each
+ * event in a unit of work of its own, stopping at the first that fails again.
+ * That event then waits for `delay`'s next answer; the ones behind it were
+ * never attempted and are due as soon as they are the head.
+ *
+ * IT DELAYS AND NOTHING ELSE. No event is evicted or given up on, however
+ * often it fails: that is an operator's decision. Nor is there a delay that
+ * stops a lane. One that cannot succeed is retried at whatever `delay` caps at,
+ * its events keep parking behind it, and a lane that reaches the queue's
+ * `maxSequenceSize` fails the batch that would park the next one, which stalls
+ * the processor as having no queue does. `reprocessDeadLetters` replays a lane
+ * at once, whatever its delay says.
+ *
+ * With several nodes, the node holding a lane's segment retries it. A node
+ * holding none of the processor's segments retries nothing.
+ */
+export function retrying<P extends EventProcessor<any, any> & Parking<any>>(processor: P, delay: RetryDelay): P {
+  if (processor.deadLetterQueue === undefined) {
+    throw new Error(
+      `retrying("${processor.name}"): there is nothing to retry without a dead-letter queue — ` +
+        `wrap the processor in deadLettering(p, queue, sequenceOf) first.`,
+    )
+  }
+  return { ...processor, retryDelay: delay }
 }
 
 /**
@@ -258,6 +306,12 @@ export function segmented<P extends EventProcessor<any, any>>(
 
 /** The unit of work a processor's batches commit in, read off its factory. */
 type TaskOf<P extends EventProcessor<any, any>> = ReturnType<P["unitOfWork"]>
+
+/** A processor that parks: what {@link deadLettering} adds, and what {@link retrying} asks for. */
+type Parking<U extends UnitOfWork> = {
+  readonly deadLetterQueue: SequencedDeadLetterQueue<U>
+  readonly sequence: Sequence
+}
 
 function sameSequence(processor: EventProcessor<any>, sequenceOf: Sequence, wrapper: string) {
   const existing = [processor.concurrent, processor.sequence, processor.segments?.sequenceOf]
@@ -347,6 +401,10 @@ export type RunningProcessor = {
    * Replay parked dead letters back through the handlers (the oldest matching
    * lane). No-op returning false when no dead-letter queue is configured. Safe
    * to call whether or not the processor is running.
+   *
+   * On a processor wrapped in {@link retrying} this replays the lane now,
+   * whether or not it is due, and a letter that fails again waits for its next
+   * delay as it would after a retry.
    */
   reprocessDeadLetters(filter?: (sequenceId: string) => boolean): Promise<boolean>
 }

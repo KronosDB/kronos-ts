@@ -245,6 +245,7 @@ function processorConflicts(a: EventProcessor<any>, b: EventProcessor<any>): str
   if (a.tokenStore !== b.tokenStore) conflicts.push("tokenStore")
   if (a.unitOfWork !== b.unitOfWork) conflicts.push("unitOfWork")
   if (a.sequence !== b.sequence || a.deadLetterQueue !== b.deadLetterQueue) conflicts.push("deadLettering")
+  if (a.retryDelay !== b.retryDelay) conflicts.push("retrying")
   if (a.batchSize !== b.batchSize) conflicts.push("batched")
   if (a.pollingIntervalMs !== b.pollingIntervalMs) conflicts.push("polling")
   if (a.concurrent !== b.concurrent) conflicts.push("concurrent")

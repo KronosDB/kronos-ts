@@ -94,7 +94,8 @@ event-sourcing/     ← NO list. The log AND the folds over it, because state IS
 event-processing/   ← kronos({ eventHandlers })     handler · context ·
                     processor · running-processor · source · tracking-token ·
                     token-store · sequence · dead-lettering ·
-                    dead-letter-queue · dead-letter-reprocessor
+                    dead-letter-queue · dead-letter-reprocessor ·
+                    dead-letter-retry
 event-scheduling/   events that have not happened yet, and the SECOND STORE TIER:
                     scheduler (the capability CONTRACT — ScheduleStoreCapability ·
                     ScheduleCapableEventStore · ScheduleToken · CancelResult) ·
@@ -640,9 +641,12 @@ polling(p, ms: number): EventProcessor<U>                       // look again ev
 //   `batched` and `polling` take anything with the field they set, so they tune a
 //   store's polling worker the same way: polling(batched(postgresSchedulingEventStore(…), 200), 250)
 concurrent(p: P, sequenceOf: Sequence): P                       // the batch's sequences side by side; one sequence in log order
-deadLettering(p: P, queue: SequencedDeadLetterQueue<U>, sequenceOf: Sequence, laneOf?: Sequence): P   // park per sequence, or per lane within it
+deadLettering(p: P, queue: SequencedDeadLetterQueue<U>, sequenceOf: Sequence, laneOf?: Sequence): P & { deadLetterQueue, sequence }   // park per sequence, or per lane within it
+retrying(p: P, delay: RetryDelay): P                            // the processor replays a parked lane itself when it is due
 segmented(p: P, count: number, sequenceOf: Sequence): P         // start as `count` segments (a power of two)
-//   all five are generic identity over the processor value (`P extends EventProcessor`), so its log's type survives them
+//   all six are generic identity over the processor value (`P extends EventProcessor`), so its log's type survives them
+//   `deadLettering` also says in its type that the processor now parks, and `retrying` takes only that:
+//   retrying a processor without a queue does not compile, wherever the other wrappers sit
 //   pipe(eventProcessor(name, eventStore, tokenStore, unitOfWork), (p) => batched(p, 1000), (p) => concurrent(p, byAccount))
 // A SEQUENCE IS ORDERED, SEQUENCES ARE NOT. Without `concurrent` the processor
 // hands over one event at a time in log order, whatever the sequences say. With it,
@@ -663,6 +667,19 @@ segmented(p: P, count: number, sequenceOf: Sequence): P         // start as `cou
 // new holder. The segments a node holds share ONE read of the log. Balancing and
 // scaling are NOT HERE: the controls are on the running processor, and whoever
 // operates the system decides when to call them.
+// A PARKED LANE IS RETRIED BY ITS PROCESSOR, when it is wrapped in `retrying`.
+type RetryDelay = (attempts: number, cause: Error, event: EventMessage) => number   // ms until the next attempt
+exponentialBackoff(initialMs: number, maxMs: number): RetryDelay   // doubles to the cap, ±25%
+// `delay` is asked on every failure, live and replayed, with the error just
+// thrown. The running processor wakes for the EARLIEST parked event that is due
+// — no interval — replays the due lanes of the segments this node holds, once
+// each, and sleeps; never more often than the polling interval, and it looks at
+// least once a minute. It DELAYS AND NOTHING ELSE: nothing is evicted, and there
+// is no answer that stops a lane (a delay that is not a finite number ≥ 0 throws
+// and fails the batch). The state is `diagnostics.backoff = { attempts, retryAt }`
+// on the letter. `reprocessDeadLetters` replays a lane at once, whatever its
+// delay says. A letter also records `replay: true` when its event was delivered
+// as a replay of the log, and `ctx.isReplay()` says so when the letter is replayed.
 // BUFFERING IS NOT HERE. A projection that folds a batch in memory and writes it
 // once is app code over the batch's unit of work: a repository on `ctx`, its write
 // in `onPrepareCommit`, which runs before the token is stored. With `concurrent`,
@@ -757,7 +774,6 @@ type SequencedDeadLetterQueue<U = UnitOfWork> // members take (processingGroup, 
   // `process` takes a unit-of-work FACTORY, not a unit of work: one per letter, and a failed letter's is rolled back
   // FUNCTION-TYPED FIELDS, NOT METHOD SHORTHAND. It costs nothing and keeps the
   // parameter positions checked contravariantly, the way a reader expects.
-deadLetterBackoff(queue, policy) · exponentialBackoff(options?)  // delays replay of a failing lane; never evicts
 inMemoryEventStore() · inMemorySnapshottingEventStore(next) · inMemoryTokenStore()
 inMemorySchedulingEventStore(next, { clock? }?)   // clock absent = system time
 
@@ -1148,6 +1164,8 @@ objects · `sequentialPerTag` and the processor's config fields (`batchSize`, `r
 `KnexHandlerEntry`, `WithKnexSupplied`, `KyselyHandlerEntry`, `WithKyselySupplied`,
 `PrismaHandlerEntry`, `WithPrismaSupplied`, `TypeormHandlerEntry`, `WithTypeormSupplied`,
 `OtlpHandlerEntry`) · DLQ constructor table/group params ·
+`deadLetterBackoff` + `retryNow` + `DeadLetterBackoffPolicy`/`DeadLetterBackoffFailure` and the
+`"hold"` answer (pacing is `retrying(p, delay)` on the processor, which also does the replaying) ·
 `AnyTagCriteria` · the five-package core split · the `extensions/` directory ·
 `uow.correlationData()`/`uow.contributeCorrelationData()` and the correlation map
 on the base unit of work · `ctx.contributeCorrelationData` · the processor's
