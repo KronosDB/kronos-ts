@@ -1002,6 +1002,9 @@ naming the entry, the chain and the fix.
 otlpExporter({ endpoint, serviceName, flushIntervalMs?, errors? }): OtlpExporter   // resource: batches, close()
   // errors?: (error: unknown) => string — what a failed span's status says. ABSENT = the
   // error's type, never its message; a function can record messages or redact them.
+  // temporality?: "cumulative" | "delta" — ABSENT = cumulative (the OTLP default, what
+  // Prometheus requires): running totals since the exporter started, every series every flush.
+  // resource["service.instance.id"] ABSENT = a random UUID per exporter, so replicas never collide.
 otlpCommandBus(bus, exporter): CommandBus       // span per dispatch; W3C traceparent into metadata
 otlpQueryBus(bus, exporter): QueryBus
 otlpHandler(handler, exporter, label?): handler        // parents (command/query msgs) / links (event msgs)

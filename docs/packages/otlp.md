@@ -153,6 +153,35 @@ Composed, the bus span sits between the operation and the handler:
 `loggingHandler`. Logging does not need OTLP — `consoleLogger` is the same
 contract. `ctx.trace.log(logger)` binds a logger to the current trace and span.
 
+## Metrics and the backend
+
+Counters and histograms are **cumulative**, the OTLP default: every flush
+sends each series' running total since the exporter started, whether or not
+it moved. That is what Prometheus's OTLP receiver accepts, and a POST that
+fails costs nothing, because the next one carries the total. A backend that
+wants deltas (Dynatrace takes nothing else) gets them with
+`temporality: "delta"`: each flush then reports only its own window.
+
+Every exporter names its process with a `service.instance.id`, a random UUID
+unless `resource` gives one, so two replicas of a service are two series
+rather than one that jumps between them. Prometheus turns it into the
+`instance` label. To read a pod name there instead, pass it:
+
+```ts
+otlpExporter({
+  endpoint,
+  serviceName: "orders",
+  resource: { "service.instance.id": process.env.HOSTNAME! }, // unique per process
+})
+```
+
+A cumulative series lives as long as the exporter, so `maxSeriesPerMetric`
+(default 1000) caps the distinct attribute combinations a metric may ever
+have. Past it, new combinations are dropped, counted into
+`kronos.otlp.dropped` and reported once to `onExportError`; the ones already
+seen keep counting. Reaching it means an attribute is unbounded, an id, say,
+which belongs on a span or a log line instead.
+
 ## Shutdown
 
 `await exporter.close()` **last**, after handlers have drained, so nothing
