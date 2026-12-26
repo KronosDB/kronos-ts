@@ -1,5 +1,12 @@
 # @kronos-ts/axon-server
 
+## 0.11.4
+
+### Patch Changes
+
+- Updated dependencies [0d5cea2]
+  - @kronos-ts/core@0.17.0
+
 ## 0.11.3
 
 ### Patch Changes
