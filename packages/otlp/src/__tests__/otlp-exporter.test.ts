@@ -224,7 +224,7 @@ describe("otlpExporter — batching and the flush loop", () => {
 })
 
 describe("otlpExporter — metric envelope", () => {
-  it("POSTs resourceMetrics with a monotonic delta sum", async () => {
+  it("POSTs resourceMetrics with a monotonic cumulative sum", async () => {
     fetchStub = stubFetch()
     const exporter = otlpExporter({
       endpoint: "http://c:4318",
@@ -251,7 +251,7 @@ describe("otlpExporter — metric envelope", () => {
     expect(forX.name).toBe("kronos.messages.handled")
     expect(forX.unit).toBe("1")
     expect(forX.sum.isMonotonic).toBe(true)
-    expect(forX.sum.aggregationTemporality).toBe(1)
+    expect(forX.sum.aggregationTemporality).toBe(2) // CUMULATIVE, what Prometheus requires
     expect(forX.sum.dataPoints[0].asInt).toBe("2")
     expect(typeof forX.sum.dataPoints[0].timeUnixNano).toBe("string")
   })
@@ -289,7 +289,7 @@ describe("otlpExporter — metric envelope", () => {
     expect(point.bucketCounts[4]).toBe("1")
   })
 
-  it("resets each series after a flush — a window reports only itself", async () => {
+  it("sends running totals from one fixed start, and resends a series that did not move", async () => {
     fetchStub = stubFetch()
     const exporter = otlpExporter({
       endpoint: "http://c:4318",
@@ -297,12 +297,66 @@ describe("otlpExporter — metric envelope", () => {
       flushIntervalMs: 60_000,
     })
     exporter.addCount({ name: "c", value: 3 })
+    exporter.recordHistogram({ name: "h", value: 1, bounds: [10] })
     await exporter.flush()
     exporter.addCount({ name: "c", value: 1 })
-    await exporter.close()
+    exporter.recordHistogram({ name: "h", value: 20, bounds: [10] })
+    await delay(5)
+    await exporter.flush()
+    await exporter.close() // nothing new: every series is sent again, unchanged
 
-    const points = fetchStub.allMetrics().map((m: any) => m.sum.dataPoints[0].asInt)
-    expect(points).toEqual(["3", "1"])
+    const sums = fetchStub.allMetrics().filter((m: any) => m.name === "c")
+    expect(sums.map((m: any) => m.sum.dataPoints[0].asInt)).toEqual(["3", "4", "4"])
+    expect(sums.every((m: any) => m.sum.aggregationTemporality === 2)).toBe(true)
+    const starts = new Set(sums.map((m: any) => m.sum.dataPoints[0].startTimeUnixNano))
+    expect(starts.size).toBe(1)
+    const [first, second] = sums.map((m: any) => BigInt(m.sum.dataPoints[0].timeUnixNano))
+    expect(second! > first!).toBe(true)
+
+    const histograms = fetchStub.allMetrics().filter((m: any) => m.name === "h")
+    const points = histograms.map((m: any) => m.histogram.dataPoints[0])
+    expect(histograms.every((m: any) => m.histogram.aggregationTemporality === 2)).toBe(true)
+    expect(points.map((p: any) => p.count)).toEqual(["1", "2", "2"])
+    expect(points.map((p: any) => p.bucketCounts)).toEqual([
+      ["1", "0"],
+      ["1", "1"],
+      ["1", "1"],
+    ])
+    expect(points[1].sum).toBe(21)
+    expect([points[1].min, points[1].max]).toEqual([1, 20])
+  })
+
+  it("under temporality \"delta\", reports each window on its own and resets", async () => {
+    fetchStub = stubFetch()
+    const exporter = otlpExporter({
+      endpoint: "http://c:4318",
+      serviceName: "svc",
+      flushIntervalMs: 60_000,
+      temporality: "delta",
+    })
+    exporter.addCount({ name: "c", value: 3 })
+    exporter.recordHistogram({ name: "h", value: 1 })
+    await exporter.flush()
+    exporter.addCount({ name: "c", value: 1 })
+    await delay(5)
+    await exporter.flush()
+    await exporter.close() // nothing new: nothing sent
+
+    const sums = fetchStub.allMetrics().filter((m: any) => m.name === "c")
+    expect(sums.map((m: any) => m.sum.dataPoints[0].asInt)).toEqual(["3", "1"])
+    expect(sums.every((m: any) => m.sum.aggregationTemporality === 1)).toBe(true)
+    // Each window starts where the last one ended.
+    expect(sums[1].sum.dataPoints[0].startTimeUnixNano).toBe(sums[0].sum.dataPoints[0].timeUnixNano)
+    const histograms = fetchStub.allMetrics().filter((m: any) => m.name === "h")
+    expect(histograms).toHaveLength(1)
+    expect(histograms[0].histogram.aggregationTemporality).toBe(1)
+    expect(fetchStub.metrics()).toHaveLength(2)
+  })
+
+  it("refuses a temporality it does not know", () => {
+    expect(() =>
+      otlpExporter({ endpoint: "http://c:4318", serviceName: "svc", temporality: "lowmemory" as never }),
+    ).toThrow('temporality must be "cumulative" or "delta"')
   })
 
   it("sends traces and metrics to their separate endpoints in one flush", async () => {
@@ -428,6 +482,43 @@ describe("otlpExporter — headers, resource and the cardinality guard", () => {
     expect(attribute(attrs, "deployment.environment.name")).toEqual({ stringValue: "prod" })
   })
 
+  it("gives every exporter its own service.instance.id, the same on every signal", async () => {
+    fetchStub = stubFetch()
+    const one = otlpExporter({ endpoint: "http://c:4318", serviceName: "svc" })
+    const two = otlpExporter({ endpoint: "http://c:4318", serviceName: "svc" })
+    for (const exporter of [one, two]) {
+      exporter.startSpan({ name: "s", kind: SpanKind.INTERNAL }).end()
+      exporter.addCount({ name: "c", value: 1 })
+      await exporter.close()
+    }
+
+    const ids = fetchStub.posts.map((post) => {
+      const [resourceEntry] = post.body.resourceSpans ?? post.body.resourceMetrics
+      return attribute(resourceEntry.resource.attributes, "service.instance.id")?.stringValue
+    })
+    expect(ids).toHaveLength(4)
+    for (const id of ids) expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+    expect(ids[0]).toBe(ids[1])
+    expect(ids[2]).toBe(ids[3])
+    expect(ids[0]).not.toBe(ids[2])
+  })
+
+  it("takes the service.instance.id it is given, and service.name always from serviceName", async () => {
+    fetchStub = stubFetch()
+    const exporter = otlpExporter({
+      endpoint: "http://c:4318",
+      serviceName: "svc",
+      resource: { "service.instance.id": "main-7d9f8c-x2kq", "service.name": "ignored" },
+    })
+    exporter.addCount({ name: "c", value: 1 })
+    await exporter.close()
+
+    const attrs = fetchStub.metrics()[0].resourceMetrics[0].resource.attributes
+    expect(attribute(attrs, "service.instance.id")).toEqual({ stringValue: "main-7d9f8c-x2kq" })
+    expect(attribute(attrs, "service.name")).toEqual({ stringValue: "svc" })
+    expect(attrs.filter((entry: any) => entry.key === "service.instance.id")).toHaveLength(1)
+  })
+
   it("drops attribute combinations past the cap, counts them, and says which metric — once", async () => {
     fetchStub = stubFetch()
     const reported: string[] = []
@@ -450,6 +541,28 @@ describe("otlpExporter — headers, resource and the cardinality guard", () => {
     expect(attribute(dropped.sum.dataPoints[0].attributes, "signal")).toEqual({ stringValue: "metrics" })
     expect(reported).toHaveLength(1)
     expect(reported[0]).toContain('metric "orders.placed" exceeded 2 distinct attribute combinations')
+  })
+
+  it("under cumulative, holds the cap for the exporter's life; under delta, per window", async () => {
+    for (const [temporality, keptAfterFlush] of [
+      ["cumulative", ["a", "b"]],
+      ["delta", ["c", "d"]],
+    ] as const) {
+      fetchStub?.restore()
+      fetchStub = stubFetch()
+      const exporter = otlpExporter({ endpoint: "http://c:4318", serviceName: "svc", maxSeriesPerMetric: 2, temporality })
+      for (const orderId of ["a", "b"]) exporter.addCount({ name: "orders.placed", value: 1, attributes: { orderId } })
+      await exporter.flush()
+      fetchStub.posts.length = 0
+      for (const orderId of ["c", "d"]) exporter.addCount({ name: "orders.placed", value: 1, attributes: { orderId } })
+      await exporter.close()
+
+      const ids = fetchStub
+        .allMetrics()
+        .filter((m: any) => m.name === "orders.placed")
+        .map((m: any) => attribute(m.sum.dataPoints[0].attributes, "orderId").stringValue)
+      expect(ids).toEqual([...keptAfterFlush])
+    }
   })
 })
 

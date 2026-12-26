@@ -114,6 +114,10 @@ export type OtlpExporterOptions = {
    * Extra RESOURCE attributes, sent once per batch beside `service.name` —
    * `service.version`, `deployment.environment.name`, `service.instance.id`.
    * What identifies the process, never anything per request.
+   *
+   * `service.instance.id` defaults to a random UUID per exporter, so two
+   * replicas of one service never report into the same series. Give your own
+   * (a pod name, say) to make it readable; it must still be unique per process.
    */
   readonly resource?: Attributes
   /**
@@ -154,15 +158,30 @@ export type OtlpExporterOptions = {
    */
   readonly sample?: number | ((traceId: string) => boolean)
   /**
+   * How counters and histograms are reported, as OTLP defines it.
+   *
+   * `"cumulative"` (the default, and the OTLP default): every flush sends
+   * each series' running total since the exporter started, every series,
+   * every time. It is what Prometheus requires, and a lost POST costs
+   * nothing — the next one carries the total.
+   *
+   * `"delta"`: every flush sends only what was recorded since the last one,
+   * then forgets it. For backends that want deltas (Dynatrace takes nothing
+   * else); a lost POST loses its window.
+   */
+  readonly temporality?: "cumulative" | "delta"
+  /**
    * `false` records and exports NO metrics — for a deployment with no metrics
    * backend. Spans and logs are unaffected. Default `true`.
    */
   readonly metrics?: boolean
   /**
-   * Distinct attribute combinations one metric name may have between flushes.
-   * Past it, new combinations are dropped, counted into `kronos.otlp.dropped`
-   * and reported once to `onExportError` — an id in an attribute is the usual
-   * cause. Default 1000.
+   * Distinct attribute combinations one metric name may have. Past it, new
+   * combinations are dropped, counted into `kronos.otlp.dropped` and reported
+   * once to `onExportError` — an id in an attribute is the usual cause.
+   * Combinations already seen keep counting. Cumulative series live as long
+   * as the exporter, so under `"cumulative"` this caps the process's lifetime;
+   * under `"delta"` it caps each flush window. Default 1000.
    */
   readonly maxSeriesPerMetric?: number
   /**
@@ -251,6 +270,10 @@ function keyValues(attributes: Attributes | undefined): KeyValue[] {
 function unixNano(epochMs: number): string {
   return String(BigInt(Math.round(epochMs * 1000)) * 1000n)
 }
+
+/** OTLP `AggregationTemporality`, by its wire numbers. */
+const AGGREGATION_TEMPORALITY_DELTA = 1
+const AGGREGATION_TEMPORALITY_CUMULATIVE = 2
 
 /** Default explicit histogram bucket boundaries, in the instrument's unit. */
 const DEFAULT_BOUNDS = [0, 5, 10, 25, 50, 75, 100, 250, 500, 750, 1000, 2500, 5000, 7500, 10000]
@@ -377,6 +400,10 @@ export function otlpExporter(options: OtlpExporterOptions): OtlpExporter {
   const describeError = options.errors ?? errorType
   const metricsEnabled = options.metrics !== false
   const maxSeriesPerMetric = options.maxSeriesPerMetric ?? 1000
+  if (options.temporality !== undefined && options.temporality !== "cumulative" && options.temporality !== "delta") {
+    throw new Error(`otlpExporter: temporality must be "cumulative" or "delta", got ${JSON.stringify(options.temporality)}`)
+  }
+  const cumulative = options.temporality !== "delta"
   const base = endpoint.endsWith("/") ? endpoint.slice(0, -1) : endpoint
 
   let spans: SpanRecord[] = []
@@ -384,7 +411,7 @@ export function otlpExporter(options: OtlpExporterOptions): OtlpExporter {
   let sums = new Map<string, SumSeries>()
   let histograms = new Map<string, HistogramSeries>()
   const dropped = { traces: 0, logs: 0, metrics: 0 }
-  /** Distinct series seen per metric name this window — the cardinality guard. */
+  /** Distinct series seen per metric name — the cardinality guard. Per window under delta, for life under cumulative. */
   let seriesPerMetric = new Map<string, number>()
   const reportedUnbounded = new Set<string>()
 
@@ -410,12 +437,20 @@ export function otlpExporter(options: OtlpExporterOptions): OtlpExporter {
     seriesPerMetric.set(name, seen + 1)
     return true
   }
-  let windowStartMs = Date.now()
+  /** When the cumulative series started counting from zero. */
+  const startedMs = Date.now()
+  let windowStartMs = startedMs
   let closed = false
   /** Serializes flushes so two POSTs of the same batch can never overlap. */
   let pending: Promise<void> = Promise.resolve()
 
-  const resource = { attributes: keyValues({ ...options.resource, "service.name": serviceName }) }
+  const resource = {
+    attributes: keyValues({
+      "service.instance.id": crypto.randomUUID(),
+      ...options.resource,
+      "service.name": serviceName,
+    }),
+  }
   const scope = { name: "@kronos-ts/otlp" }
 
   async function post(path: string, body: unknown, signal: "traces" | "metrics" | "logs"): Promise<void> {
@@ -472,9 +507,12 @@ export function otlpExporter(options: OtlpExporterOptions): OtlpExporter {
 
   function drainMetrics(): unknown | undefined {
     if (sums.size === 0 && histograms.size === 0) return undefined
-    const startTimeUnixNano = unixNano(windowStartMs)
+    // CUMULATIVE: a fixed start, so a restart (a new start) reads as a counter
+    // reset. DELTA: the window's own start.
+    const startTimeUnixNano = unixNano(cumulative ? startedMs : windowStartMs)
     const timeUnixNano = unixNano(Date.now())
     windowStartMs = Date.now()
+    const aggregationTemporality = cumulative ? AGGREGATION_TEMPORALITY_CUMULATIVE : AGGREGATION_TEMPORALITY_DELTA
 
     const metrics: unknown[] = []
     for (const series of sums.values()) {
@@ -491,9 +529,7 @@ export function otlpExporter(options: OtlpExporterOptions): OtlpExporter {
               asInt: String(Math.round(series.value)),
             },
           ],
-          // DELTA: each flush reports the window, then resets. A batching
-          // exporter has no business pretending to remember a process total.
-          aggregationTemporality: 1,
+          aggregationTemporality,
           isMonotonic: true,
         },
       })
@@ -517,13 +553,17 @@ export function otlpExporter(options: OtlpExporterOptions): OtlpExporter {
               explicitBounds: series.bounds,
             },
           ],
-          aggregationTemporality: 1,
+          aggregationTemporality,
         },
       })
     }
-    sums = new Map()
-    histograms = new Map()
-    seriesPerMetric = new Map()
+    if (!cumulative) {
+      // A delta reports its window and forgets it. A cumulative series keeps
+      // counting, and is sent again next flush whether or not it moved.
+      sums = new Map()
+      histograms = new Map()
+      seriesPerMetric = new Map()
+    }
     return { resourceMetrics: [{ resource, scopeMetrics: [{ scope, metrics }] }] }
   }
 
