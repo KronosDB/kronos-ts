@@ -362,3 +362,128 @@ describe("kronosDbQueryBus — subscription queries, serving", () => {
     expect(sub.events).toHaveLength(1)
   })
 })
+
+describe("kronosDbQueryBus — subscription queries another instance answers", () => {
+  let r: Rig
+  afterEach(() => r?.close())
+
+  const json = (value: unknown) => new TextEncoder().encode(JSON.stringify(value))
+
+  /** A handler bus whose handler counts how often it ran, and the server's end of its stream. */
+  async function instance() {
+    let answered = 0
+    const handlerBus = bus(r.another())
+    handlerBus.subscribe(Watch, async () => {
+      answered++
+      return "initial"
+    })
+    await until(() => r.server.handlerStreams.some((h) => h.names.has(Watch) && h.permits > 0), "the handler")
+    const stream = r.server.handlerStreams.find((h) => h.names.has(Watch))!
+    const tell = (frame: Frame) => stream.connection.reply(stream.stream, 0, frame)
+    /** The server tells this instance of a subscription it asked another one to answer. */
+    const join = (subscriptionId: string, payload: unknown, permits: bigint, name = Watch) =>
+      tell({
+        name: "JoinSubscriptionQuery",
+        body: {
+          subscription: {
+            subscriptionId, permits,
+            query: { messageId: `q-${subscriptionId}`, name, timestamp: 1, metadata: [], instructions: [], clientId: "", componentName: "", payload: { typeName: name, revision: "", data: json(payload) } },
+          },
+        },
+      })
+    /** What the instance sent the server for a subscription, in order. */
+    const sent = (subscriptionId: string) =>
+      stream.connection.received.flatMap((f) =>
+        f.frame.name === "SubscriptionQueryHandled" && f.frame.body.subscriptionId === subscriptionId ? [f.frame.body.event] : [],
+      )
+    const settled = () => new Promise((resolve) => setTimeout(resolve, 30))
+    return { handlerBus, stream, tell, join, sent, settled, answered: () => answered }
+  }
+
+  it("holds the subscription without answering it, and sends it the updates it emits", async () => {
+    r = await rig()
+    const it = await instance()
+    const grantsBefore = it.stream.grants.length
+    it.join("elsewhere", { id: "x" }, 8n)
+    await it.settled()
+    // Nothing to answer: the handler does not run, and no permit was spent.
+    expect(it.answered()).toBe(0)
+    expect(it.sent("elsewhere")).toEqual([])
+    expect(it.stream.grants.length).toBe(grantsBefore)
+
+    await it.handlerBus.emitUpdate(Watch, payloadEquals({ id: "x" }), "for x")
+    await it.handlerBus.emitUpdate(Watch, payloadEquals({ id: "y" }), "for y")
+    await until(() => it.sent("elsewhere").length === 1, "the update")
+    await it.settled()
+    expect(it.sent("elsewhere").map((e) => e.kind)).toEqual(["update"])
+  })
+
+  it("can end a subscription it holds", async () => {
+    r = await rig()
+    const it = await instance()
+    it.join("ending", { id: "x" }, 8n)
+    it.join("failing", { id: "y" }, 8n)
+    await it.settled()
+    await it.handlerBus.completeSubscription(Watch, payloadEquals({ id: "x" }))
+    await it.handlerBus.completeSubscriptionExceptionally(Watch, new Error("gone"), payloadEquals({ id: "y" }))
+    await until(() => it.sent("ending").length === 1 && it.sent("failing").length === 1, "both endings")
+    expect(it.sent("ending")[0]!.kind).toBe("complete")
+    expect(it.sent("failing")[0]!.kind).toBe("completeExceptionally")
+    // Over: nothing more goes to it.
+    await it.handlerBus.emitUpdate(Watch, () => true, "late")
+    await it.settled()
+    expect(it.sent("ending")).toHaveLength(1)
+  })
+
+  it("holds back what the subscriber has no permits for, like the instance that answered", async () => {
+    r = await rig()
+    const it = await instance()
+    it.join("slow", { id: "x" }, 1n)
+    await it.settled()
+    for (const value of ["a", "b", "c"]) await it.handlerBus.emitUpdate(Watch, () => true, value)
+    await until(() => it.sent("slow").length === 1, "the first update")
+    await it.settled()
+    expect(it.sent("slow")).toHaveLength(1)
+
+    it.tell({ name: "SubscriptionQueryPermits", body: { subscriptionId: "slow", permits: 5n } })
+    await until(() => it.sent("slow").length === 3, "the rest")
+  })
+
+  it("forgets a subscription the server cancels", async () => {
+    r = await rig()
+    const it = await instance()
+    it.join("going", { id: "x" }, 8n)
+    await it.settled()
+    it.tell({ name: "CancelSubscriptionQuery", body: { subscriptionId: "going" } })
+    await it.settled()
+    await it.handlerBus.emitUpdate(Watch, () => true, "late")
+    await it.settled()
+    expect(it.sent("going")).toEqual([])
+  })
+
+  it("holds a subscription once, however often it is told of it", async () => {
+    r = await rig()
+    const it = await instance()
+    // Asked for the initial result, then told of the same subscription.
+    const sub = await rawSubscription(r.client, "both", Watch, { id: "x" }, 8n)
+    await until(() => sub.events.length === 1, "the initial result")
+    it.join("both", { id: "x" }, 8n)
+    it.join("both", { id: "x" }, 8n)
+    await it.settled()
+    await it.handlerBus.emitUpdate(Watch, () => true, "once")
+    await until(() => sub.events.length === 2, "the update")
+    await it.settled()
+    expect(sub.events.map((e) => e.kind)).toEqual(["initialResult", "update"])
+    expect(it.answered()).toBe(1)
+  })
+
+  it("ignores a subscription for a query it does not handle", async () => {
+    r = await rig()
+    const it = await instance()
+    it.join("stale", { id: "x" }, 8n, "kronos.test.Other")
+    await it.settled()
+    await it.handlerBus.emitUpdate("kronos.test.Other", () => true, "nobody")
+    await it.settled()
+    expect(it.sent("stale")).toEqual([])
+  })
+})

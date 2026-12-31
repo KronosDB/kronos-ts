@@ -80,10 +80,19 @@ export type NativeWelcome = {
    * send of an append that was written is written again.
    */
   readonly retrySafeAppends: boolean
+  /**
+   * The server has every handler of a query hold its subscription queries, so
+   * that any instance of an application can send an update. False for a server
+   * that does not: there only the instance it asked for the initial result
+   * holds a subscription, and an update another instance emits reaches nobody.
+   */
+  readonly sharedSubscriptionQueries: boolean
 }
 
 /** Feature bit 0 of Hello and Welcome: appends that can be sent again. */
 const FEATURE_RETRY_SAFE_APPENDS = 1n
+/** Feature bit 1: subscription queries that every handler of their query holds. */
+const FEATURE_SHARED_SUBSCRIPTION_QUERIES = 2n
 
 export type NativeTransportOptions = {
   readonly host: string
@@ -449,6 +458,7 @@ export function openNativeTransport(options: NativeTransportOptions): Promise<Na
         maxFrame: w1.maxFrame,
         heartbeatMs: w1.heartbeat,
         retrySafeAppends: (w1.features & FEATURE_RETRY_SAFE_APPENDS) !== 0n,
+        sharedSubscriptionQueries: (w1.features & FEATURE_SHARED_SUBSCRIPTION_QUERIES) !== 0n,
       }
       maxFrame = w1.maxFrame
       clearTimeout(handshakeTimer)
@@ -711,7 +721,7 @@ export function openNativeTransport(options: NativeTransportOptions): Promise<Na
       try {
         encodeHello(first, {
           version: PROTOCOL_VERSION,
-          features: FEATURE_RETRY_SAFE_APPENDS,
+          features: FEATURE_RETRY_SAFE_APPENDS | FEATURE_SHARED_SUBSCRIPTION_QUERIES,
           recordFormat: RECORD_FORMAT,
           clientName: options.clientName,
           clientId: options.clientId,
