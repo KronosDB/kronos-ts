@@ -42,7 +42,7 @@ const commands = kronosDbCommandBus(localCommandBus(unitOfWork), kdb, "default",
 | Axon gRPC outgoing queue | 4096 frames per stream; overflow is an explicit error |
 | Subscriber registrations | 1024 per query bus |
 | Provider registrations | 1024 per query bus |
-| Provider held updates | 1024 per subscription for a subscriber without credit; beyond that the subscription is ended with an error (KronosDB) |
+| Provider held updates | 1024 per subscription and instance for a subscriber without credit, and 1024 more at the server (0.19 or later); beyond either the subscription is ended with an error (KronosDB) |
 | Axon response-credit records | `maxPendingRequests` (1024); includes early credits, expires at the request deadline |
 | RabbitMQ subscription mirror | 16384 entries per registry |
 | Subscription consumer buffer | 256 updates by default; positive integer required |
@@ -97,7 +97,7 @@ runAfterCommitOrImmediately(sendUpdate, uow)
 
 A one-item consumer buffer does not imply one wire credit: refills need time to reach the server. The larger wire window fixes the observed small-window race for a consuming subscriber; an overloaded local consumer still receives an overflow error.
 
-**These streams are not durable event feeds.** The KronosDB server drops an update when a subscriber's credits are exhausted, without telling it; this client therefore holds updates at the provider until the subscriber grants credit, and ends a subscription whose subscriber never does. Increasing credit headroom does not make unlimited producer bursts lossless. RabbitMQ's subscription registry remains a best-effort gossip mirror; registration propagation and process failure can lose updates or leave stale remote claims. No replay cursor, gap-free reconnect, or exactly-once subscription delivery is promised. Use a durable event store/processor for changes that must survive failure, and requery/resubscribe after interruption.
+**These streams are not durable event feeds.** A KronosDB server before 0.19 drops an update when a subscriber's credits are exhausted, without telling it; this client therefore holds updates at the provider until the subscriber grants credit, and ends a subscription whose subscriber never does. From 0.19 every instance that handles the query holds the subscription and may emit to it. Each instance counts only what it sent itself, so the server holds what they sent beyond the subscriber's credit, up to 1024 updates, and then ends the subscription with `KRONOSDB-4008`. Increasing credit headroom does not make unlimited producer bursts lossless. RabbitMQ's subscription registry remains a best-effort gossip mirror; registration propagation and process failure can lose updates or leave stale remote claims. No replay cursor, gap-free reconnect, or exactly-once subscription delivery is promised. Use a durable event store/processor for changes that must survive failure, and requery/resubscribe after interruption.
 
 The standalone flow-controlled sender now surfaces send failures and completes only after queued updates drain. It is not a substitute for missing end-to-end credit acknowledgements in a server protocol.
 

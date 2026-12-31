@@ -190,6 +190,17 @@ peers on the first sweep after 30 seconds without a heartbeat (up to 40 seconds
 after the last heartbeat). Upgrade RabbitMQ participants together. Older nodes
 do not announce heartbeats, so upgraded peers can expire their subscriptions.
 A newly joined emitter can miss updates while it learns existing subscriptions.
+With KronosDB, every instance that handles a query holds its subscription
+queries, not only the instance the server asked for the initial result. The
+instance that calls `emitUpdate` is whichever projected the event, and its
+filter is a function of that process, so the server gives each subscription to
+all of them: an update reaches the subscriber whichever instance emits it, and
+so does a completion. An instance that starts later is given the subscriptions
+that are open, and a subscription goes on while any instance still handles its
+query. Two instances that emit the same update send it twice. This needs
+KronosDB 0.19 or later. An older server gives a subscription only to the
+instance it asked, and an update any other instance emits reaches nobody.
+
 Live updates use mandatory routing
 and publisher confirms on the standard connection. A broker confirmation does
 not guarantee the client read the update. A disconnect ends the stream with

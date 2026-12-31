@@ -52,6 +52,7 @@ import {
   FLAG_END,
   FrameKind,
   decodeHandleSubscriptionQuery,
+  decodeJoinSubscriptionQuery,
   decodeSubscriptionEvent,
   decodeSubscriptionQueryPermits,
   decodeCancelSubscriptionQuery,
@@ -67,6 +68,7 @@ import {
   writeU64,
   type Payload,
   type SubscriptionEvent,
+  type SubscriptionQuery,
   type Writer,
 } from "./protocol/kronosdb-protocol.js"
 import type { ResilienceConfig } from "./resilience.js"
@@ -159,11 +161,20 @@ export function kronosDbQueryBus<U extends UnitOfWork = UnitOfWork>(
     return known
   }
   const subscriptions = new Map<string, UpdateHandler>()
-  // Subscriptions the SERVER has routed to this instance as the handler. Each
-  // entry was opened by some subscriber (possibly remote) for a query name we
+  // Subscriptions the SERVER has given this instance to hold. Each entry was
+  // opened by some subscriber (possibly remote) for a query name we
   // registered as a handler for. emitUpdate / completeSubscription apply the
   // caller-supplied filter against these to decide which subscribers to
   // target; the server routes each event back to the exact subscriber.
+  //
+  // EVERY INSTANCE THAT HANDLES THE QUERY HOLDS THE SUBSCRIPTION, NOT ONLY THE
+  // ONE THAT ANSWERS IT. The server asks one instance for the initial result
+  // (HandleSubscriptionQuery) and tells the others of the subscription
+  // (JoinSubscriptionQuery). It has to: the instance that calls emitUpdate is
+  // whichever projected the event, which is unrelated to the instance that
+  // was asked, and the filter is a function of this process, so nobody else
+  // can apply it. A server that does not grant the feature tells only the one
+  // it asked, and an update from any other instance reaches nobody.
   const provided = new Map<string, ProvidedSubscription>()
 
   // The permits the server holds for this stream incarnation; undefined
@@ -230,6 +241,13 @@ export function kronosDbQueryBus<U extends UnitOfWork = UnitOfWork>(
           void handleSubscription(subscription.subscriptionId, Number(subscription.permits), incoming, session).catch((err) => {
             console.error("KronosDB query bus: inbound subscription response failed", err)
           })
+          return
+        }
+        case FrameKind.JoinSubscriptionQuery: {
+          // Another instance answers the initial result, and the server
+          // spent no permit on this: there is nothing to run and nothing to
+          // answer, only a subscription to remember.
+          joinSubscription(decodeJoinSubscriptionQuery(reader(buf, start, end)).subscription, session)
           return
         }
         case FrameKind.SubscriptionQueryPermits: {
@@ -380,6 +398,26 @@ export function kronosDbQueryBus<U extends UnitOfWork = UnitOfWork>(
   function finish(subscriptionId: string, sub: ProvidedSubscription, event: SubscriptionEvent): void {
     sub.ending = event
     drain(subscriptionId, sub)
+  }
+
+  /** Hold a subscription another instance answers the initial result of. */
+  function joinSubscription(subscription: SubscriptionQuery, session: HandlerSession): void {
+    const { subscriptionId, query } = subscription
+    // Asked for its initial result too, or told twice: it is held already.
+    if (provided.has(subscriptionId) || !localHandlers.has(query.name)) return
+    if (provided.size >= MAX_SUBSCRIPTIONS) {
+      console.error(`KronosDB query bus: cannot hold subscription "${subscriptionId}" for "${query.name}": ${MAX_SUBSCRIPTIONS} are held already. Updates this instance emits will not reach it.`)
+      return
+    }
+    let payload: unknown
+    try {
+      payload = deserializeResult(serializer, { type: query.payload.typeName, revision: query.payload.revision, data: query.payload.data })
+    } catch (error) {
+      // The instance that answers it reports this to the subscriber.
+      console.error(`KronosDB query bus: cannot read the query of subscription "${subscriptionId}" for "${query.name}"`, error)
+      return
+    }
+    provided.set(subscriptionId, { queryName: query.name, payload, session, permits: Number(subscription.permits), held: [], ending: undefined })
   }
 
   async function handleSubscription(

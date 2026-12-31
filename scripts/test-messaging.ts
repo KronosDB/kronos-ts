@@ -9,6 +9,7 @@ const suites = [
   "integrationtests/src/__tests__/e2e-kronosdb.integration.test.ts",
   "integrationtests/src/__tests__/bus-topology-kronosdb.integration.test.ts",
   "integrationtests/src/__tests__/kronosdb-native-messaging.integration.test.ts",
+  "integrationtests/src/__tests__/subscription-fanout-kronosdb.integration.test.ts",
   "integrationtests/src/__tests__/e2e-inmemory.integration.test.ts",
   "integrationtests/src/__tests__/transactional-commands.integration.test.ts",
 ]

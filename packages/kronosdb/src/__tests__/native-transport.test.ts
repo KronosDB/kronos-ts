@@ -65,13 +65,21 @@ describe("native transport — handshake", () => {
       maxFrame: 4096,
       heartbeatMs: 5000,
       retrySafeAppends: true,
+      sharedSubscriptionQueries: false,
     })
   })
 
   it("asks for retry-safe appends in Hello, and reports whether Welcome granted them", async () => {
     const { transport, connection } = await connected({ features: 0n }, "secret")
-    expect(connection.hello.features).toBe(1n)
+    expect(connection.hello.features & 1n).toBe(1n)
     expect(transport.welcome.retrySafeAppends).toBe(false)
+  })
+
+  it("asks for subscription queries every handler holds, and reports whether Welcome granted them", async () => {
+    const { transport, connection } = await connected({ features: 3n }, "secret")
+    expect(connection.hello.features).toBe(3n)
+    expect(transport.welcome.retrySafeAppends).toBe(true)
+    expect(transport.welcome.sharedSubscriptionQueries).toBe(true)
   })
 
   it("grants each stream a window in Hello: 8 MiB unless told otherwise", async () => {
